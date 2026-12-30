@@ -52,6 +52,14 @@ def test_an_answer_that_no_longer_fits_is_asked(prompter):
     assert prompter.asked == ["Deploy to:", "VM name:", "Where is the VM image?"]
 
 
+def test_a_host_that_is_greyed_out_now_is_asked_for_again(prompter):
+    """The first run could use it; it is in maintenance mode now."""
+    prompter.replay = {"batch.targets": [["host", "esx-b"]]}
+    hosts = [("esx-a", ("host", "esx-a")), ("esx-b", ("host", "esx-b"), "maintenance mode")]
+    prompter.checkbox("Deploy to:", hosts, field_name="batch.targets")
+    assert prompter.asked == ["Deploy to:"]
+
+
 def test_a_licence_a_password_and_the_review_are_never_reused(prompter):
     prompter.replay = {"ovf.accept_eula": True, "secret": "x"}
     prompter.answers = {"ovf.accept_eula": True, "_iso_copy_offered": "x", "--delete-iso": True, "vm.name": "a"}
@@ -137,12 +145,15 @@ def test_a_retry_with_another_image_is_pointed_out():
     from vsphere_vm_deployment.batch import BatchDeployment
 
     def check(interactive, now):
-        b = NS(retry_doc={"image": "Ubuntu build 1", "image_sha256": "a" * 64}, image=NS(sha256=now, display="x"),
+        b = NS(retry_doc={"image": "Ubuntu build 1", "image_sha256": "a" * 64}, image=NS(sha256=now, display="x", source_kind="local"),
                p=NS(interactive=interactive), batch_warnings=[])
         BatchDeployment._check_retry_image(b)
         return b.batch_warnings
 
-    assert check(True, "a" * 64) == [] and check(True, None) == []
+    assert check(True, "a" * 64) == []
+    assert "is not known" in check(True, None)[0]  # never passed over without a word
+    with pytest.raises(ConfigError, match="is not known"):
+        check(False, None)
     assert "not the one the first run deployed" in check(True, "b" * 64)[0]
     with pytest.raises(ConfigError, match="not the one the first run deployed"):
         check(False, "b" * 64)
@@ -190,7 +201,9 @@ def test_a_retry_takes_how_the_first_run_was_started_from_its_results_file(tmp_p
     man.unlink()
     got = _retry_settings(f)
     assert "manifest" not in got and got["manifest_gone"] == str(man)  # said, or refused with --yes, by deploy
-    assert _retry_settings(tmp_path / "missing.json") == {}
+    f.write_text(json.dumps({"batch": True, "vms": [], "manifest": str(man), "options": {"parallel": "many"}}))
+    with pytest.raises(ConfigError, match="options.parallel is not valid"):
+        _retry_settings(f)
 
 
 def test_a_retry_refuses_what_its_results_file_cannot_give(tmp_path):

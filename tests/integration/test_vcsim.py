@@ -5,8 +5,8 @@ discovery, OVA import through an NFC lease with real HTTP uploads, ISO upload to
 reconfiguration, power-on, snapshots, list and destroy.
 
 vcsim is a partial simulator: it does not boot guests (no IP address), does not model privileges or DVS
-uplinks, and returns some enum values empty (handled by tests/vcsim_compat.py). Real-environment testing is
-still required; see docs/testing.md.
+uplinks, and gives a few answers that a real server does not give (corrected in tests/vcsim_compat.py).
+Real-environment testing is still required; see docs/testing.md.
 
 Run with:  VCSIM_BIN=/path/to/vcsim pytest -m vcsim
 """
@@ -14,6 +14,7 @@ Run with:  VCSIM_BIN=/path/to/vcsim pytest -m vcsim
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 import json
 import os
@@ -27,6 +28,7 @@ import pytest
 import vcsim_compat
 import yaml
 from ovabuilder import build_ova
+from printedlist import printed_rows
 from pyVim.connect import Disconnect, SmartConnect
 from pyVmomi import vim
 from typer.testing import CliRunner
@@ -225,7 +227,7 @@ post_deploy: {power_on: true, wait_for_ip: false, snapshot: false}
         _set_drs(si, "DC0_C0", False)
 
 
-def test_duplicate_name_and_replace(cli, si):
+def test_duplicate_name_and_replace(cli, si, monkeypatch):
     build_ova(cli.images / "ubuntu-test.ova")
     m = manifest(cli.tmp, """
 vm: {name: e2e-dup}
@@ -239,6 +241,10 @@ post_deploy: {power_on: false, snapshot: false}
     r = cli(*args, ok=False)
     assert r.exit_code != 0 and "already exists" in r.output
     first = find_vm(si, "e2e-dup")._moId
+    r = cli(*args, "--replace", ok=False)  # the simulator's ESXi hosts cannot be reached, so an upload to them is not known to work
+    assert r.exit_code != 0 and "was not replaced" in " ".join(r.output.split())
+    assert find_vm(si, "e2e-dup")._moId == first
+    monkeypatch.setattr("vsphere_vm_deployment.deploy.Deployment._check_upload_hosts", lambda self: None)
     cli(*args, "--replace")
     assert find_vm(si, "e2e-dup")._moId != first
 
@@ -500,6 +506,8 @@ def test_access_setup_refuses_to_overwrite_an_existing_permission(cli, si):
 
 
 def test_access_setup_and_remove_on_standalone_esxi(esxsim, isolated_dirs, monkeypatch):
+    from vsphere_vm_deployment import access
+
     monkeypatch.setenv("VMDEPLOY_PASSWORD", PASSWORD)
     runner = CliRunner()
 
@@ -519,14 +527,19 @@ def test_access_setup_and_remove_on_standalone_esxi(esxsim, isolated_dirs, monke
         users = s.RetrieveContent().userDirectory.RetrieveUserGroups(
             searchStr="vmdeploy", exactMatch=True, findUsers=True, findGroups=False)
         assert [u.principal for u in users] == ["vmdeploy"]
-        # vcsim does not return the description setup stored, so the user must be named explicitly
-        r = run("access", "remove", "-p", "esx", "--yes", "--trust-fingerprint", esxsim["fp"],
-                "--delete-user", "vmdeploy")
-        assert "Local user vmdeploy" in r.output
-        assert "vmdeploy-deployer" not in _roles(s)
-        assert not s.RetrieveContent().userDirectory.RetrieveUserGroups(
+        remove = ("access", "remove", "-p", "esx", "--yes", "--trust-fingerprint", esxsim["fp"])
+        r = runner.invoke(app, [*remove, "--delete-user", "vmdeploy"], catch_exceptions=False)
+        assert r.exit_code == 2 and "no longer available" in " ".join(r.output.split()) and "vmdeploy-deployer" in _roles(s)
+        # vcsim does not return the description setup stored: nothing says that the user is setup's, so its access stays
+        assert "Kept role vmdeploy-deployer" in " ".join(run(*remove).output.split()) and "vmdeploy-deployer" in _roles(s)
+        monkeypatch.setattr(access, "_made_by_setup", lambda user: user is not None)  # an ESXi host does
+        out = " ".join(run(*remove).output.split())
+        assert "Local ESXi user vmdeploy" in out and "vmdeploy-deployer" not in _roles(s)
+        assert s.RetrieveContent().userDirectory.RetrieveUserGroups(  # it stays, for a person to delete
             searchStr="vmdeploy", exactMatch=True, findUsers=True, findGroups=False)
     finally:
+        with contextlib.suppress(vim.fault.NotFound):
+            s.RetrieveContent().accountManager.RemoveUser(userName="vmdeploy")
         Disconnect(s)
 
 
@@ -594,6 +607,22 @@ def _vm_folder_child(si, name):
     return next((c for c in dc.vmFolder.childEntity if isinstance(c, vim.Folder) and c.name == name), None)
 
 
+def _attribute(si):
+    """The custom attribute that setup labels its folders with, or None."""
+    return next((f for f in si.RetrieveContent().customFieldsManager.field or [] if f.name == "vmdeploy"), None)
+
+
+def _delete_by_hand(si, *folders):
+    """What `access remove` leaves for a person: the folder(s), and the custom attribute."""
+    from pyVim.task import WaitForTask
+
+    for folder in folders:
+        if folder is not None:
+            WaitForTask(folder.Destroy_Task())
+    if made := _attribute(si):
+        si.RetrieveContent().customFieldsManager.RemoveCustomFieldDef(key=made.key)
+
+
 def _setup_with_new_folder(cli, folder_name, user):
     # One user per test: vcsim keeps orphaned permissions after a role is deleted (real vCenter does not)
     return cli("access", "setup", "--yes", "--trust-fingerprint", cli.fp, "--user", user,
@@ -601,7 +630,7 @@ def _setup_with_new_folder(cli, folder_name, user):
                "--network", "VM Network", "--new-profile", "sim-" + folder_name)
 
 
-def test_access_setup_creates_labels_and_removes_its_folder(cli, si):
+def test_access_setup_creates_and_labels_a_folder_that_remove_leaves(cli, si):
     r = _setup_with_new_folder(cli, "vmdeploy-svc-folder", "svc-folder@vsphere.local")
     assert "New VM folder" in r.output and "Access created for" in r.output
     folder = _vm_folder_child(si, "vmdeploy-svc-folder")
@@ -612,26 +641,15 @@ def test_access_setup_creates_labels_and_removes_its_folder(cli, si):
 
     r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp)
     out = " ".join(r.output.split())
-    assert "VM folder vmdeploy-svc-folder (was empty)" in out
-    # the plan lists the custom attribute that goes with the last labelled folder (it was removed unannounced)
-    plan = " ".join(r.output.replace("│", " ").split())  # table cells wrap at the test's terminal width
-    assert "Custom attribute 'vmdeploy' (the label on the folder(s) above; no other folder uses it)" in plan
-    assert _vm_folder_child(si, "vmdeploy-svc-folder") is None
-    assert not [f for f in si.RetrieveContent().customFieldsManager.field or [] if f.name == "vmdeploy"]
-
-
-def test_access_remove_keeps_a_folder_that_is_not_empty(cli, si):
-    _setup_with_new_folder(cli, "vmdeploy-busy", "svc-busy@vsphere.local")
-    folder = _vm_folder_child(si, "vmdeploy-busy")
-    folder.CreateFolder(name="something-inside")
-    try:
-        r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp)
-        assert "is KEPT" in " ".join(r.output.split())
-        assert _vm_folder_child(si, "vmdeploy-busy") is not None
-    finally:
-        from pyVim.task import WaitForTask
-
-        WaitForTask(_vm_folder_child(si, "vmdeploy-busy").Destroy_Task())
+    assert "Role vmdeploy-deployer" in out and "vmdeploy-deployer" not in _roles(si)
+    assert "- VM folder vmdeploy-svc-folder: it looks empty to your account. To delete it: " in out
+    assert "- Custom attribute 'vmdeploy': it is set on Folder vmdeploy-svc-folder, and maybe on others" in out
+    folder = _vm_folder_child(si, "vmdeploy-svc-folder")
+    assert folder is not None and _attribute(si)
+    out = " ".join(cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp).output.split())
+    assert "Nothing: no permission or role that" in out and "but it may have some that is hidden" in out
+    _delete_by_hand(si, folder)
+    assert "No access created" in cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp).output
 
 
 def test_access_setup_needs_a_folder_choice_in_yes_mode(cli, si):
@@ -650,15 +668,13 @@ def test_access_setup_new_folder_inside_an_existing_folder(cli, si):
         assert "/Lab/vmdeploy-nested" in " ".join(r.output.split())
         assert [c.name for c in parent.childEntity] == ["vmdeploy-nested"]
         r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp)
-        assert not list(parent.childEntity)  # the setup folder is gone, the parent stays
+        assert [c.name for c in parent.childEntity] == ["vmdeploy-nested"] and "vmdeploy-deployer" not in _roles(si)
         r = cli("access", "setup", "--yes", "--trust-fingerprint", cli.fp, "--user", "svc-nested2@vsphere.local",
                 "--new-folder", "Missing/vmdeploy-x", "--compute", "DC0_C0", "--datastore", "LocalDS_0",
                 "--network", "VM Network", ok=False)
         assert r.exit_code == 2 and "does not exist" in r.output
     finally:
-        from pyVim.task import WaitForTask
-
-        WaitForTask(parent.Destroy_Task())
+        _delete_by_hand(si, parent)
 
 
 def test_ip_uses_reads_the_real_api_shape(vcsim):
@@ -677,48 +693,73 @@ def test_ip_uses_reads_the_real_api_shape(vcsim):
 
 def test_access_remove_handles_vms_left_in_the_accounts_folder(cli, si):
     # A real-world sequence: remove the access while VMs are still in the folder, then clean up later.
+    from vsphere_vm_deployment import vmnotes
+
     _setup_with_new_folder(cli, "vmdeploy-leftovers", "svc-left@vsphere.local")
     build_ova(cli.images / "ubuntu-test.ova")
+    for name in ("own-vm", "left-vm"):
+        m = manifest(cli.tmp, f"""
+vm: {{name: {name}}}
+placement: {{cluster: DC0_C0, host: DC0_C0_H0, datastore: LocalDS_0, folder: /vmdeploy-leftovers}}
+networks: [{{portgroup: VM Network}}]
+guest: {{enabled: false}}
+post_deploy: {{power_on: true, wait_for_ip: false}}
+""")
+        cli("deploy", "-f", m, "--local", "ubuntu-test.ova", "--yes", "--trust-fingerprint", cli.fp)
+    vm = find_vm(si, "left-vm")
+    account, server, uuid = vmnotes.origin(vm.config.annotation)  # the administrator deployed it, not the account
+    assert account and "svc-left" not in account and uuid == vm.config.instanceUuid
+    assert server == si.RetrieveContent().about.instanceUuid
+
+    def as_if_the_account_had_deployed(vm):  # the simulator has one user only
+        notes = vm.config.annotation.replace(f"account: {account}", r"account: VSPHERE.LOCAL\svc-left")
+        wait_task(vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(annotation=notes)))
+
+    as_if_the_account_had_deployed(find_vm(si, "own-vm"))
+    out = " ".join(cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms").output.split())
+    assert f"Kept VM 'left-vm': {account} deployed it, and this run takes no deploy permission on the folder away" in out
+    assert "VM own-vm (powered off and deleted)" in out
+    assert find_vm(si, "own-vm") is None and find_vm(si, "left-vm") is not None and "vmdeploy-deployer" not in _roles(si)
+
+    # Later: that no permission of the account is seen does not show that it has none
+    as_if_the_account_had_deployed(vm)
+    out = " ".join(cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms").output.split())
+    cells = " ".join(out.replace("│", " ").split())  # the reason is in a table, over several lines
+    assert "this run takes no deploy permission on the folder away from that account, which may still use it" in cells
+    assert "1 VM(s) deployed by vmdeploy: left-vm." in out and find_vm(si, "left-vm") is not None
+    cli("destroy", "left-vm", "--yes", "--trust-fingerprint", cli.fp)
+    folder = _vm_folder_child(si, "vmdeploy-leftovers")
+    assert find_vm(si, "left-vm") is None and folder is not None and _attribute(si)
+    _delete_by_hand(si, folder)
+
+
+def test_access_remove_keeps_the_vms_of_a_folder_on_which_the_account_has_no_permission_any_more(cli, si):
+    from vsphere_vm_deployment import vmnotes
+
+    user = r"VSPHERE.LOCAL\svc-partly"
+    _setup_with_new_folder(cli, "vmdeploy-partly", "svc-partly@vsphere.local")
+    build_ova(cli.images / "ubuntu-test.ova")
     m = manifest(cli.tmp, """
-vm: {name: left-vm}
-placement: {cluster: DC0_C0, host: DC0_C0_H0, datastore: LocalDS_0, folder: /vmdeploy-leftovers}
+vm: {name: partly-vm}
+placement: {cluster: DC0_C0, host: DC0_C0_H0, datastore: LocalDS_0, folder: /vmdeploy-partly}
 networks: [{portgroup: VM Network}]
 guest: {enabled: false}
-post_deploy: {power_on: true, wait_for_ip: false}
+post_deploy: {power_on: false}
 """)
     cli("deploy", "-f", m, "--local", "ubuntu-test.ova", "--yes", "--trust-fingerprint", cli.fp)
-    assert find_vm(si, "left-vm") is not None
+    vm = find_vm(si, "partly-vm")
+    account, _server, _uuid = vmnotes.origin(vm.config.annotation)
+    wait_task(vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(annotation=vm.config.annotation.replace(f"account: {account}",
+                                                                                                f"account: {user}"))))
+    folder = _vm_folder_child(si, "vmdeploy-partly")
+    am = si.RetrieveContent().authorizationManager
+    am.RemoveEntityPermission(entity=folder, user=user, isGroup=False)  # by hand: its other permissions are still there
 
-    r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp)  # default: keep the VMs
-    out = " ".join(r.output.split())
-    assert "are kept" in out and "--delete-vms" in out and "left-vm" in out
-    assert find_vm(si, "left-vm") is not None and _vm_folder_child(si, "vmdeploy-leftovers") is not None
-
-    r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms")  # later clean-up
-    out = " ".join(r.output.split())
-    assert "VM left-vm (powered off and deleted)" in out and "VM folder vmdeploy-leftovers (was empty)" in out
-    assert find_vm(si, "left-vm") is None and _vm_folder_child(si, "vmdeploy-leftovers") is None
-
-
-def test_access_remove_cleans_up_after_a_folder_deleted_by_hand(cli, si):
-    # A real-world sequence: access removed, then the folder deleted in the vSphere Client; only the
-    # custom attribute definition is left behind.
-    from pyVim.task import WaitForTask
-
-    _setup_with_new_folder(cli, "vmdeploy-by-hand", "svc-hand@vsphere.local")
-    cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms")
-    # recreate the situation: a labelled folder deleted by hand leaves the attribute definition
-    cfm = si.RetrieveContent().customFieldsManager
-    cfm.AddCustomFieldDef(name="vmdeploy", moType=vim.Folder)
-    folder = _vm_folder_child(si, "vmdeploy-by-hand")
-    if folder is not None:
-        WaitForTask(folder.Destroy_Task())
-
-    r = cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp)
-    out = " ".join(r.output.split())
-    assert "no folder uses it any more" in out and "Custom attribute 'vmdeploy'" in out
-    assert not [f for f in si.RetrieveContent().customFieldsManager.field or [] if f.name == "vmdeploy"]
-    assert "No access created" in cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp).output
+    out = " ".join(cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms").output.split())
+    assert f"Kept VM 'partly-vm': {user} deployed it, and this run takes no deploy permission on the folder away" in out
+    assert find_vm(si, "partly-vm") is not None and "vmdeploy-deployer" not in _roles(si)
+    cli("destroy", "partly-vm", "--yes", "--trust-fingerprint", cli.fp)
+    _delete_by_hand(si, folder)
 
 
 def test_access_audit_finds_setup_and_confirms_clean_up(cli, si):
@@ -737,6 +778,10 @@ def test_access_audit_finds_setup_and_confirms_clean_up(cli, si):
     assert "Audit of" in cli("access", "audit", "--yes", "--trust-fingerprint", cli.fp).output  # the command runs
 
     cli("access", "remove", "--yes", "--trust-fingerprint", cli.fp, "--delete-vms")
+    left = sections()
+    assert left["Roles"].clean and not left["Custom attribute"].clean  # the folder and its label are left, and named
+    assert any(row[0] == "vmdeploy-audit" for row in left["VM folders"].rows)
+    _delete_by_hand(si, _vm_folder_child(si, "vmdeploy-audit"))
     after = sections()
     assert after["Roles"].clean and after["Custom attribute"].clean
     assert not after["Accounts used with vmdeploy"].note  # the directory lookup ran against the real API
@@ -983,10 +1028,8 @@ post_deploy: {power_on: false}
         assert "has different content; not used" in out
     cd = next(d for d in find_vm(si, "golden-vm").config.hardware.device if isinstance(d, vim.vm.device.VirtualCdrom))
     assert cd.backing.fileName == "[LocalDS_0] vmdeploy-iso/golden-2.iso"
-    from vsphere_vm_deployment import isolib
-
     ds = next(d for d in si.RetrieveContent().rootFolder.childEntity[0].datastore if d.name == "LocalDS_0")
-    assert isolib._size_on(ds, "LocalDS_0", "vmdeploy-iso", "golden.iso") == size  # the planted file untouched
+    assert _size_on(ds, "vmdeploy-iso", "golden.iso") == size  # the planted file untouched
 
 
 def test_windows_11_below_microsofts_minimum_is_blocked(cli, si):
@@ -1034,11 +1077,16 @@ post_deploy: {power_on: false}
         "--trust-fingerprint", cli.fp)
 
 
-def _copy_exists(si, fname):
+def _size_on(ds, folder, name):
+    """The size of this file or folder on LocalDS_0; None when it is not there."""
     from vsphere_vm_deployment import isolib
 
-    ds = si.RetrieveContent().rootFolder.childEntity[0].datastore[0]
-    return isolib._size_on(ds, "LocalDS_0", "vmdeploy-iso", fname) is not None
+    found = isolib._stat_on(ds, "LocalDS_0", folder, name)
+    return found[0] if found else None
+
+
+def _copy_exists(si, fname):
+    return _size_on(si.RetrieveContent().rootFolder.childEntity[0].datastore[0], "vmdeploy-iso", fname) is not None
 
 
 def test_destroy_offers_the_iso_copy_separately(cli, si):
@@ -1063,11 +1111,11 @@ def test_images_prune_lists_and_deletes_only_unused_copies(cli, si):
     assert _copy_exists(si, "prune-me.iso")  # listing only
     cli("images", "prune", "--yes", "--trust-fingerprint", cli.fp, "--delete-unused")
     assert not _copy_exists(si, "prune-me.iso") and _copy_exists(si, "keep-me.iso")
-    cli("destroy", "keep-a", "--yes", "--trust-fingerprint", cli.fp, "--delete-iso")  # last copy: folder goes too
+    cli("destroy", "keep-a", "--yes", "--trust-fingerprint", cli.fp, "--delete-iso")
     from vsphere_vm_deployment.isocopies import folder_entries
 
     left = folder_entries(si.RetrieveContent().rootFolder.childEntity[0].datastore[0], "LocalDS_0")
-    assert not _copy_exists(si, "keep-me.iso") and left != []  # removed, or still holds other tests' copies
+    assert not _copy_exists(si, "keep-me.iso") and left is not None  # the folder stays, also without any copy in it
 
 
 # ------------------------------------------------------------------------------------------------ any ISO / OVA / OVF
@@ -1371,51 +1419,32 @@ post_deploy: {power_on: false}
     out = " ".join(r.output.split())
     assert r.exit_code == 130 and find_vm(si, "cancel-me") is None
     assert "Nothing is left behind" in out or "Removed the partially created VM" in out
-    from vsphere_vm_deployment import isolib
-
     ds = si.RetrieveContent().rootFolder.childEntity[0].datastore[0]
-    assert isolib._size_on(ds, "LocalDS_0", "", "cancel-me") is None  # no folder left on the datastore
+    assert _size_on(ds, "", "cancel-me") is None  # no folder left on the datastore
 
 
-def test_aborted_import_folder_is_deleted_when_vcenter_leaves_it(cli, si, monkeypatch):
-    """Real vCenter 8.0.3 unregisters an aborted import's VM but leaves its folder: vmdeploy deletes that folder,
-    and nothing that is not a top-level VM folder."""
+def test_the_folder_that_an_aborted_import_leaves_is_seen_and_not_deleted(si):
+    """Real vCenter 8.0.3 unregisters an aborted import's VM but leaves its folder. vmdeploy says whether it is there; it
+    could only be deleted by its path, which another VM can have by then."""
     from types import SimpleNamespace
 
-    from vsphere_vm_deployment import isolib
-    from vsphere_vm_deployment.connection import Connection
     from vsphere_vm_deployment.deploy import Deployment
+    from vsphere_vm_deployment.tasks import wait_task
 
     c = si.RetrieveContent()
     dc = c.rootFolder.childEntity[0]
     ds = dc.datastore[0]
     c.fileManager.MakeDirectory(name="[LocalDS_0] left-by-import", datacenter=dc, createParentDirectories=True)
     d = Deployment.__new__(Deployment)
-    d.conn = Connection(si=si, profile=None, decision=None, trust=None)
-    d.plan = SimpleNamespace(datastore=SimpleNamespace(obj=ds), dc=SimpleNamespace(obj=dc))
-    d.vm_dir = "[LocalDS_0] "  # the datastore root is never deleted
-    assert d._delete_import_folder() == "none"
-    d.vm_dir = "[LocalDS_0] left-by-import/deeper"  # nor anything below a VM folder
-    assert d._delete_import_folder() == "none"
+    d.plan = SimpleNamespace(datastore=SimpleNamespace(obj=ds))
+    for not_a_vm_folder in ("[LocalDS_0] ", "[LocalDS_0] left-by-import/deeper", None):
+        d.vm_dir = not_a_vm_folder
+        assert d._import_folder_there() is None
     d.vm_dir = "[LocalDS_0] left-by-import"
-    assert d._folder_exists("LocalDS_0", "left-by-import")
-
-    # the host still holds the files right after the abort: the first delete fails, a retry succeeds
-    real_fm = c.fileManager
-    calls = []
-
-    class BusyOnce:
-        def DeleteDatastoreFile_Task(self, **kw):
-            calls.append(kw["name"])
-            if len(calls) == 1:
-                raise RuntimeError("Cannot delete file [LocalDS_0] left-by-import")
-            return real_fm.DeleteDatastoreFile_Task(**kw)
-
-    d.conn = SimpleNamespace(content=SimpleNamespace(fileManager=BusyOnce()))
-    monkeypatch.setattr("vsphere_vm_deployment.deploy.time.sleep", lambda s: None)
-    assert d._delete_import_folder() == "deleted" and len(calls) == 2
-    assert not d._folder_exists("LocalDS_0", "left-by-import")
-    assert isolib._size_on(ds, "LocalDS_0", "", "left-by-import") is None
+    assert d._import_folder_there() is True
+    assert _size_on(ds, "", "left-by-import") is not None  # it is still there
+    wait_task(c.fileManager.DeleteDatastoreFile_Task(name="[LocalDS_0] left-by-import", datacenter=dc))
+    assert d._import_folder_there() is False
 
 
 def test_local_iso_already_on_a_datastore_is_used_instead_of_uploaded(cli, si, vcsim):
@@ -1448,6 +1477,8 @@ post_deploy: {power_on: false}
 
 
 def test_cancelled_iso_upload_deletes_the_partial_file(cli, si, monkeypatch):
+    import re
+
     from vsphere_vm_deployment import deploy as deploy_mod
 
     real_upload = deploy_mod.upload_stream
@@ -1461,6 +1492,7 @@ def test_cancelled_iso_upload_deletes_the_partial_file(cli, si, monkeypatch):
 
     (cli.images / "cut-short.iso").write_bytes(os.urandom(512 * 1024))
     monkeypatch.setattr(deploy_mod, "upload_stream", cut_short)
+    monkeypatch.setenv("COLUMNS", "200")  # the file name does not wrap
     m = manifest(cli.tmp, """
 vm: {name: cut-short}
 placement: {cluster: DC0_C0, host: DC0_C0_H0, datastore: LocalDS_0}
@@ -1469,8 +1501,10 @@ networks: [{portgroup: VM Network}]
 post_deploy: {power_on: false}
 """)
     r = cli("deploy", "-f", m, "--local", "cut-short.iso", "--yes", "--trust-fingerprint", cli.fp, ok=False)
-    assert r.exit_code == 130 and "Deleted the partly uploaded ISO" in " ".join(r.output.split())
-    assert not _copy_exists(si, "cut-short.iso") and find_vm(si, "cut-short") is None
+    named = re.search(r"Deleted the failed upload \[LocalDS_0\] vmdeploy-iso/(cut-short\.vmdeploy-upload-[0-9a-f]{32}\.iso)\.",
+                      " ".join(r.output.split()))
+    assert r.exit_code == 130 and named, r.output
+    assert not _copy_exists(si, named[1]) and not _copy_exists(si, "cut-short.iso") and find_vm(si, "cut-short") is None
 
 
 def test_keyprovider_backup_reports_a_vcenter_without_one(cli):
@@ -1590,13 +1624,19 @@ def test_batch_failure_is_isolated_listed_and_retried(cli, si, monkeypatch):
     # vmdeploy marker is refused and listed, so the exit code is 4.
     wait_task(find_vm(si, "bt-fail-1").Rename_Task(newName="bt-fail-1-renamed"))
     wait_task(find_vm(si, "bt-fail-3").ReconfigVM_Task(spec=vim.vm.ConfigSpec(annotation="someone else's VM")))
-    r = cli("destroy", "--batch", doc["results_file"], "--batch", again["results_file"], "--yes",
-            "--trust-fingerprint", cli.fp, ok=False)
+    with monkeypatch.context() as wide:
+        wide.setenv("COLUMNS", "200")  # no cell of the list wraps
+        r = cli("destroy", "--batch", doc["results_file"], "--batch", again["results_file"], "--yes",
+                "--trust-fingerprint", cli.fp, ok=False)
     out = " ".join(r.output.split())
     assert r.exit_code == 4, out
     assert find_vm(si, "bt-fail-1-renamed") is None and find_vm(si, "bt-fail-2") is None
     assert find_vm(si, "bt-fail-3") is not None and "not deployed by vmdeploy" in out
-    assert "bt-fail-1-renamed (was" in out and "Deleted 2 of 2" in out, out  # the cell may wrap
+    assert sorted(printed_rows(r.output, "VM", "Folder", "Host", "Power", "Action")) == [
+        ("bt-fail-1-renamed (was bt-fail-1)", "/", "DC0_C0_H0", "off", "delete"),  # only the renamed VM has an old name
+        ("bt-fail-2", "/", "DC0_C0_H1", "off", "delete"),
+        ("bt-fail-3", "/", "DC0_C0_H2", "off", "not deployed by vmdeploy (its Notes have no vmdeploy marker)")], r.output
+    assert "Deleted 2 of 2" in out, out
     wait_task(find_vm(si, "bt-fail-3").Destroy_Task())
 
     # Nothing left: the same files now only list VMs that are gone. `latest` is the newest file (the retry's).
@@ -1666,7 +1706,7 @@ def test_batch_stop_on_failure_and_keep_failed(cli, si, monkeypatch):
 
 
 def test_batch_name_clash_is_listed_with_where_the_vm_is(cli, si):
-    """An existing name: the review says where that VM is (folder, host); --yes skips that VM and deploys the rest;
+    """An existing name: the review says where that VM is (folder, host, ID); --yes skips that VM and deploys the rest;
     `on_check_failure: cancel` changes nothing (exit code 2)."""
     build_ova(cli.images / "ubuntu-test.ova")
     cli("deploy", "-f", manifest(cli.tmp, """
@@ -1676,16 +1716,17 @@ networks: [{portgroup: VM Network}]
 guest: {enabled: false}
 post_deploy: {power_on: false}
 """), "--local", "ubuntu-test.ova", "--yes", "--trust-fingerprint", cli.fp)
+    there = f"already exists (folder /, host DC0_C0_H2, ID {find_vm(si, 'bt-clash-2')._moId})"
     cancel = manifest(cli.tmp, _three("bt-clash", 2) + "  on_check_failure: cancel\n")
     r = cli("deploy", "-f", cancel, "--local", "ubuntu-test.ova", "--yes", "--trust-fingerprint", cli.fp, ok=False)
     out = " ".join(r.output.split())
-    assert r.exit_code == 2 and "already exists (folder /, host DC0_C0_H2)" in out
+    assert r.exit_code == 2 and there in out
     assert find_vm(si, "bt-clash-1") is None
     r = cli("deploy", "-f", manifest(cli.tmp, _three("bt-clash", 2)), "--local", "ubuntu-test.ova", "--yes",
             "--trust-fingerprint", cli.fp, "--json", ok=False)
     doc = _batch_doc(r)
     assert r.exit_code == 4 and [v["status"] for v in doc["vms"]] == ["deployed", "skipped", "deployed"]
-    assert "already exists (folder /, host DC0_C0_H2)" in doc["vms"][1]["error"]
+    assert there in doc["vms"][1]["error"]
 
 
 def test_batch_iso_is_uploaded_once_and_drs_places_the_vms(cli, si):
@@ -1766,8 +1807,8 @@ def _scripted_prompter(monkeypatch, answers: dict[str, object]) -> list[str]:
 
 
 def test_batch_interactive_questions(cli, si, monkeypatch):
-    """The interactive batch: hosts from a checklist (an unusable host greyed out), the number of VMs, a name
-    pattern, one datastore choice for all hosts, hostnames, static addresses, the review, then the build."""
+    """The interactive batch: hosts from a checklist, the number of VMs, a name pattern, one datastore choice for
+    all hosts, hostnames, static addresses, the review, then the build."""
     build_ova(cli.images / "ubuntu-test.ova")
     m = manifest(cli.tmp, """
 resources: {cpu: 1, memory_gb: 1}
@@ -1879,7 +1920,7 @@ post_deploy: {power_on: false, snapshot: false}
     assert "As that run: manifest" in out and "image --local" in out and "profile sim" in out, out
     assert again["exit_code"] == 0 and [v["name"] for v in again["vms"]] == ["bt-rep-DC0_H0-2"], out
     assert again["vms"][0]["host"] == "DC0_H0" and "(as in the first run)" in out
-    assert again["retry_of"] == str(Path(doc["results_file"]).resolve())
+    assert again["retry_of"] == Path(doc["results_file"]).name  # a name only: looked up beside its file
 
     r = cli("destroy", "--batch", "latest", "--yes", "--trust-fingerprint", cli.fp)
     out = " ".join(r.output.split())

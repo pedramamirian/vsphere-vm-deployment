@@ -12,6 +12,8 @@ import ipaddress
 import re
 from dataclasses import dataclass
 
+from .errors import DeploymentError
+
 _DOTTED = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 
@@ -125,27 +127,47 @@ class IpUse:
     owner: str  # "VM 'name'" or "ESXi host 'name' (vmk0)"
     network: str | None  # portgroup name, None if unknown
     host: str  # ESXi host the VM runs on / the host itself
+    vm_id: str | None = None  # the VM's ID (names are only unique within a folder); None for a host
 
 
-def ip_uses(conn) -> list[IpUse]:
-    """IPv4 addresses reported by running VMs (VMware Tools) and by ESXi hosts' VMkernel adapters."""
+def ip_uses(conn, unread: list[str] | None = None) -> list[IpUse]:
+    """IPv4 addresses reported by running VMs (VMware Tools) and by ESXi hosts' VMkernel adapters. A read that fails
+    raises DeploymentError: "nothing uses it" and "no answer" must not look the same. `unread` is given the hosts and
+    VMs whose addresses the server did not give (unread_note words it): what they use is not in the result. A running
+    VM without VMware Tools reports none, which is not a failed read."""
     from pyVmomi import vim
 
     from .inventory import collect, display
+    from .tasks import fault_message
 
+    refused: list[tuple[object, str]] = []
+    try:
+        host_rows = collect(conn, vim.HostSystem, ["name", "config.network.vnic"], strict=True)
+        vm_rows = collect(conn, vim.VirtualMachine, ["name", "guest.net", "runtime.host", "runtime.powerState"],
+                          strict=True, refused=refused)
+    except Exception as e:  # noqa: BLE001
+        raise DeploymentError(f"the addresses in use could not be read ({fault_message(e)})") from e
+    unread = [] if unread is None else unread
+    withheld = {(getattr(obj, "_moId", None), path) for obj, path in refused}
     hosts = {}
     uses: list[IpUse] = []
-    for obj, props in collect(conn, vim.HostSystem, ["name", "config.network.vnic"]):
+    for obj, props in host_rows:
         name = props.get("name", "?")
         hosts[obj._moId] = name  # noqa: SLF001
+        if props.get("config.network.vnic") is None:  # every ESXi host has at least one
+            unread.append(f"ESXi host '{name}'")
         for vnic in props.get("config.network.vnic") or []:
             ip = getattr(getattr(vnic.spec, "ip", None), "ipAddress", None)
             if ip and ":" not in ip:
                 mask = getattr(vnic.spec.ip, "subnetMask", None)
                 prefix = ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen if mask else None
                 uses.append(IpUse(ip, prefix, f"ESXi host '{name}' ({vnic.device})", vnic.portgroup or None, name))
-    for _obj, props in collect(conn, vim.VirtualMachine, ["name", "guest.net", "runtime.host", "runtime.powerState"]):
-        if props.get("runtime.powerState") != "poweredOn":
+    for vm, props in vm_rows:
+        owner, vm_id = f"VM '{display(props.get('name')) or '?'}'", getattr(vm, "_moId", None)
+        state = props.get("runtime.powerState")
+        if state is None or (state == "poweredOn" and (vm_id, "guest.net") in withheld):
+            unread.append(owner)
+        if state != "poweredOn":
             continue
         host_ref = props.get("runtime.host")
         host = hosts.get(getattr(host_ref, "_moId", None), "?")
@@ -155,23 +177,39 @@ def ip_uses(conn) -> list[IpUse]:
             for c in configs:
                 if c.ipAddress and ":" not in c.ipAddress:
                     seen.add(c.ipAddress)
-                    uses.append(IpUse(c.ipAddress, c.prefixLength, f"VM '{display(props.get('name'))}'", nic.network, host))
+                    uses.append(IpUse(c.ipAddress, c.prefixLength, owner, nic.network, host, vm_id))
             for ip in nic.ipAddress or []:
                 if ":" not in ip and ip not in seen:
-                    uses.append(IpUse(ip, None, f"VM '{display(props.get('name'))}'", nic.network, host))
+                    uses.append(IpUse(ip, None, owner, nic.network, host, vm_id))
     return uses
+
+
+def unread_note(unread: list[str]) -> str | None:
+    """Why ip_uses() is incomplete, or None when it is not."""
+    if not unread:
+        return None
+    more = f" and {len(unread) - 3} more" if len(unread) > 3 else ""
+    return f"the server did not give the addresses of {', '.join(unread[:3])}{more}"
+
+
+def not_checked(address: str, problem: str) -> str:
+    """The blocker for a static address when ip_uses() failed or is incomplete: it is not used on a guess. (What the
+    server cannot know, such as a powered-off VM's address, is not a failed check: see ip_uses.)"""
+    return (f"{address.split('/')[0]} was not checked, so it is not used: {problem}. When the server gives this again "
+            "(reconnect the host, give this account read access), run this again, or use DHCP.")
 
 
 def find_conflicts(uses: list[IpUse], address: str, network: str, *, ignore_vm: str | None = None) \
         -> tuple[list[str], list[str]]:
-    """(blockers, warnings) for putting `address` (CIDR) on portgroup `network`."""
+    """(blockers, warnings) for putting `address` (CIDR) on portgroup `network`. `ignore_vm`: the ID of the VM that
+    is replaced, whose address is free by then. Not its name: another folder may hold a VM of the same name."""
     iface = ipaddress.IPv4Interface(address.strip())
     ip = str(iface.ip)
     blockers: list[str] = []
     warnings: list[str] = []
     subnets_here: set[ipaddress.IPv4Network] = set()
     for u in uses:
-        if ignore_vm and u.owner == f"VM '{ignore_vm}'":
+        if ignore_vm and u.vm_id == ignore_vm:
             continue
         if u.network == network and u.prefix and u.owner.startswith("VM"):
             subnets_here.add(ipaddress.IPv4Interface(f"{u.ip}/{u.prefix}").network)

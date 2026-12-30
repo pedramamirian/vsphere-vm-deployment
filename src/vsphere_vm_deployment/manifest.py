@@ -7,6 +7,7 @@ Unknown keys are rejected so typos are caught before anything is deployed.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from enum import StrEnum
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from . import limits
 from .errors import ConfigError
 
 VM_NAME_RE = re.compile(r"^[^/\\%]{1,80}$")
@@ -184,6 +186,9 @@ class GuestNetwork(Strict):
                 raise ValueError(f"guest.network.address: {problem}")
             if self.gateway and (problem := gateway_error(self.gateway, self.address)):
                 raise ValueError(f"guest.network.gateway: {problem}")
+        elif self.address or self.gateway:  # would be ignored: the VM would come up with an address from DHCP
+            raise ValueError("guest.network: address and gateway are only used with mode: static (add it, or remove "
+                             "them)")
         if problem := dns_error(self.dns):
             raise ValueError(f"guest.network.dns: {problem}")
         return self
@@ -390,17 +395,27 @@ class Manifest(Strict):
 
 
 def load_manifest(path: str | Path | None) -> Manifest:
+    return read_manifest(path)[0]
+
+
+def read_manifest(path: str | Path | None) -> tuple[Manifest, str | None]:
+    """The manifest and the SHA-256 of what was read (None without a file)."""
     if not path:
-        return Manifest()
+        return Manifest(), None
     p = Path(path)
     if not p.exists():
         raise ConfigError(f"Manifest not found: {p}")
     try:
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as e:
+        raw = limits.read_file(p, limits.TEXT)
+        data = yaml.safe_load(raw.decode("utf-8-sig")) or {}
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{p} is not UTF-8 text ({e}).", hint="Save it as UTF-8.") from e
+    except (yaml.YAMLError, ValueError, RecursionError) as e:  # ValueError: far too large, or e.g. an impossible date
         raise ConfigError(f"{p} is not valid YAML: {e}") from e
+    except OSError as e:
+        raise ConfigError(f"Could not read the manifest {p}: {e.strerror or e}") from e
     try:
-        return Manifest.model_validate(data)
+        return Manifest.model_validate(data), hashlib.sha256(raw).hexdigest()
     except ValidationError as e:
         lines = []
         for err in e.errors():

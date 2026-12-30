@@ -152,6 +152,12 @@ def sets_dhcp_identifier(guest: GuestSpec | None) -> bool:
     return bool(net and net.mode == "dhcp" and guest.dhcp_identifier == "mac")
 
 
+def writes_dhcp(guest: GuestSpec | None) -> bool:
+    """Are there DHCP settings to write: the identifier, or DNS servers and search domains besides DHCP's?"""
+    net = guest_network(guest) if guest else None
+    return bool(net and net.mode == "dhcp" and (guest.dhcp_identifier == "mac" or net.dns or net.search))
+
+
 def render_metadata(hostname: str | None, guest: GuestSpec, mac: str | None = None) -> str:
     md: dict = {"instance-id": f"vmdeploy-{uuid.uuid4()}"}
     if hostname:
@@ -169,10 +175,10 @@ OVF_NETWORK_CONFIG = "network-config"  # the OVF property cloud-init's OVF datas
 
 
 def ovf_network_config(guest: GuestSpec, mac: str | None) -> str | None:
-    """The `network-config` OVF property value (base64 YAML) for DHCP with the MAC as identifier, or None. cloud-init
+    """The `network-config` OVF property value (base64 YAML) for DHCP settings (writes_dhcp), or None. cloud-init
     applies it before the network starts; settings written by user-data come too late: the guest would already
     have asked for an address the image's way. Static addresses still go through user-data (tested route)."""
-    if not sets_dhcp_identifier(guest):
+    if not writes_dhcp(guest):
         return None
     doc = {"network": _netplan(guest_network(guest), mac, guest.dhcp_identifier)}
     return base64.b64encode(yaml.safe_dump(doc, sort_keys=False).encode()).decode()

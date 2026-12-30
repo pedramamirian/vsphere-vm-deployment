@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -10,13 +11,13 @@ from types import SimpleNamespace
 from pyVmomi import vim, vmodl
 
 from .connection import license_fault_to_error
-from .errors import DeploymentError
+from .errors import DeploymentError, UserAborted
 
 log = logging.getLogger(__name__)
 _FIELDS = ("info.state", "info.progress", "info.error", "info.result")
 
 
-def _task_info(task):
+def task_info(task):
     """task.info, or only the fields we need when the full TaskInfo cannot be read (some servers, e.g. vcsim,
     report a non-inventory object such as the FileManager as the task's entity, which pyVmomi rejects)."""
     try:
@@ -46,13 +47,17 @@ def fault_message(err) -> str:
 
 def wait_task(task, *, on_progress: Callable[[float], None] | None = None, poll: float = 0.5,
               timeout: float | None = None, what: str = "task"):
-    """Block until `task` finishes. Returns task.info.result. Raises DeploymentError on failure."""
+    """Block until `task` finishes. Returns task.info.result. Raises DeploymentError on failure.
+
+    `on_progress` may raise to stop waiting (a cancelled batch does), but not once the task has succeeded: its
+    result, e.g. the VM it created, is always returned, and the caller's next step notices the cancel."""
     start = time.monotonic()
     while True:
-        info = _task_info(task)
+        info = task_info(task)
         if info.state == vim.TaskInfo.State.success:
             if on_progress:
-                on_progress(1.0)
+                with contextlib.suppress(UserAborted):
+                    on_progress(1.0)
             return info.result
         if info.state == vim.TaskInfo.State.error:
             err = info.error

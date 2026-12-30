@@ -25,8 +25,26 @@ NUMBER_KEYS = frozenset({"n", "i"})
 
 # VM results. "problem": the VM was fully built, then a later step (e.g. the snapshot) failed; the VM is kept.
 DEPLOYED, PROBLEM, FAILED, SKIPPED, NOT_STARTED = "deployed", "problem", "failed", "skipped", "not-started"
-RETRYABLE = frozenset({FAILED, SKIPPED, NOT_STARTED})
+BUILDING = "building"  # only in the file of a batch that is running, or was stopped before it could say what became of it
+RETRYABLE = frozenset({FAILED, SKIPPED, NOT_STARTED, BUILDING})
+# What a result leaves behind (each VM's `recovery` in the results file). "recoverable": nothing, so running it again is
+# enough. "failed": something that running it again does not undo: a VM that is there, or its folder on the datastore, or
+# the VM it replaced, which is deleted for good. "unresolved": what is on the server is not known; somebody has to look.
+COMPLETED, RECOVERABLE, LEFT_BEHIND, UNRESOLVED = "completed", "recoverable", "failed", "unresolved"
 PARTLY_EXIT_CODE = 4  # some VMs deployed, some not (docs/design/batch-deployment.md, section 9)
+
+
+def recovery(r: dict) -> str:
+    """COMPLETED, RECOVERABLE, LEFT_BEHIND or UNRESOLVED for a VM's row of a results file."""
+    replaced, folder = ((r.get(k) or {}).get("outcome") for k in ("replaced", "datastore_folder"))
+    if r["status"] == BUILDING or r.get("unconfirmed") or replaced == "unfinished":
+        return UNRESOLVED
+    if r["status"] == DEPLOYED:
+        return COMPLETED
+    if (r["status"] == PROBLEM or r.get("kept") or r.get("cleanup_failed") or replaced == "deleted"
+            or folder == "left"):
+        return LEFT_BEHIND
+    return UNRESOLVED if folder else RECOVERABLE
 
 
 def has_placeholder(value: str | None) -> bool:
@@ -290,6 +308,7 @@ class SpaceUse:
     datastore: str
     initial: int
     full: int
+    shared: int = 0  # besides these: what all the VMs of a datastore use together (the ISO), so it counts once
 
 
 def fit_datastores(uses: Sequence[SpaceUse], free: dict[str, int],
@@ -304,13 +323,14 @@ def fit_datastores(uses: Sequence[SpaceUse], free: dict[str, int],
     for u in uses:
         have = free.get(u.datastore, 0)
         used = taken.get(u.datastore, 0)
-        if used + u.initial > have:
+        extra = 0 if u.datastore in taken else u.shared
+        if used + extra + u.initial > have:
             before = f"; the batch's VMs before this one take {describe(used)} of it" if used else ""
             refused[u.key] = (f"datastore {u.datastore} has {describe(have)} free{before}, and this VM needs "
-                              f"{describe(u.initial)}")
+                              f"{describe(u.initial + extra)}")
             continue
-        taken[u.datastore] = used + u.initial
-        grow[u.datastore] = grow.get(u.datastore, 0) + u.full
+        taken[u.datastore] = used + extra + u.initial
+        grow[u.datastore] = grow.get(u.datastore, 0) + extra + u.full
     for ds, total in grow.items():
         if total > free.get(ds, 0):
             warnings[ds] = (f"if their thin disks fill up, the batch's VMs on {ds} can use {describe(total)} but it "
@@ -385,7 +405,8 @@ def tally_by_host(rows: Sequence[dict]) -> dict[str, HostTally]:
 
 
 def retry_names(doc: dict) -> set[str]:
-    """From a batch results file: the VMs to deploy again (failed, skipped or not started), by the name their
+    """From a batch results file: the VMs to deploy again (failed, skipped, not started, or being built when the batch
+    was stopped: BatchDeployment._make_slots looks for those first), by the name their
     pattern gives (`pattern_name`): name_conflict: next-free may have named web-01 web-01-2, and the retry matches
     its VMs before name clashes are resolved again."""
     if not isinstance(doc, dict) or not isinstance(doc.get("vms"), list):

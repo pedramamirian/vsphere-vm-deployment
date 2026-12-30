@@ -2,7 +2,8 @@
 
 A manifest is an optional YAML file passed with `vmdeploy deploy -f <file>`. **Every key is optional.** What a
 manifest leaves out is taken from the image (OVA/OVF descriptor) or asked interactively. With `--yes`,
-missing answers stop the run with the name of the key to set. Unknown keys are rejected.
+missing answers stop the run with the name of the key to set. Unknown keys are rejected. The file must be an ordinary
+one of at most 4 MB, not a pipe (`-f <(command)`).
 
 Command-line image flags (`--local`, `--url`, `--preset`, `--datastore-file`, `--sha256`) override `image:`.
 
@@ -11,7 +12,7 @@ profile: lab                      # connection profile (default: your default pr
 
 vm:
   name: web01                     # 1-80 characters, no / \ %
-  notes: Free text added to the VM's Notes (the tool adds its own marker and image details below it)
+  notes: Free text added to the VM's Notes (the tool adds its marker, the image and which account deployed the VM below it)
 
 image:                            # choose one source
   local: ubuntu.ova               # file in ./images, or a full path
@@ -19,7 +20,8 @@ image:                            # choose one source
   # preset: ubuntu-lts            # see `vmdeploy images list`
   # datastore: "[datastore1] iso/ubuntu-24.04-live-server-amd64.iso"   # ISO or OVA on a datastore
   #                               #   (`datastore_iso:` is still accepted)
-  sha256: <64 hex characters>     # optional expected SHA-256 (local, url, or a datastore file: read once to check)
+  sha256: <64 hex characters>     # optional expected SHA-256, for any source (a datastore file is read once to check;
+                                  #   a preset must have it as its published SHA-256). Leave it out, not empty
   reuse_datastore_copy: true      # ISO: a local or downloaded ISO already on a datastore is offered for use there
                                   #   when its sampled contents match (its full SHA-256 is checked first).
                                   #   Unset: asked (with --yes: used). true: also a copy whose contents could not
@@ -112,7 +114,8 @@ batch:
   start: 1                        # the first {n}
   name_conflict: skip             # a name that already exists: skip (that VM is listed with the folder and host
                                   #   of the existing one) | next-free (the next unused number) | replace (only
-                                  #   VMs this tool deployed; same as --replace)
+                                  #   VMs this tool deployed, in the folder the new one goes to; same as
+                                  #   --replace)
   hostname: "{name}"              # cloud-init hostname: a pattern ({name} = the VM's name, plus the placeholders
                                   #   above), a fixed name, or `skip` (left to the image). Default: {name}
   distribution: per_host          # per_host: `count` VMs on each target | total: `count` VMs in all, each going
@@ -162,15 +165,20 @@ batch:
   give it a few spare addresses. A retry keeps each VM's planned address while it is free, and a VM that replaces
   another keeps that one's. vCenter does not see powered-off VMs, VMs without VMware Tools or other devices: leave
   their addresses out of the range. A retry also skips the addresses its earlier runs gave to VMs that are still
-  there (deployed, kept or not deleted), even powered off: they are in the results files. A `list` is exact instead: one address per VM, in order (for addresses planned
-  per VM, e.g. in DNS); an address in use there fails its VM's check.
+  there (deployed, kept or not deleted), even powered off: they are in the results files. When the server does not say
+  which addresses are in use, or only in part, or an earlier results file is missing, a range gives out no (new)
+  address and those VMs fail their check. A `list` is exact instead: one address per VM, in order (for addresses planned
+  per VM, e.g. in DNS); an address in use there, or one that could not be
+  checked, fails its VM's check.
 - **OVF properties** (in `ovf.properties` or a target's `ovf`) may use `{name}`, `{hostname}`, `{address}` (the
   VM's address without its prefix) and the placeholders above, e.g. `vami.ip0.MyAppliance: "{address}"`. Each
   VM's values are checked once they are filled in.
 - **Guest settings** (`guest:`) are shared by every VM. Set `guest: {enabled: false}` to just create the VMs.
 - **The results file** (`batch-<date>-<time>.json`, next to the log files) lists every VM with its result, step
-  and reason. `--retry-failed FILE` with the same manifest deploys only the VMs it lists as failed, skipped or not
-  started, with the same names and addresses.
+  and reason, its ID (`moid`, `instance_uuid`) if it was created, and what became of a VM it replaced (`replaced`);
+  `vcenter_uuid` or `esxi_uuid` is the server they are on, and `batch_id` is also in the VMs' Notes. It is saved as the
+  batch runs: `finished` is empty until its end. `--retry-failed FILE` with the same manifest deploys only the VMs it lists
+  as failed, skipped, not started or still being built, with the same names and addresses.
 
 ## Notes
 

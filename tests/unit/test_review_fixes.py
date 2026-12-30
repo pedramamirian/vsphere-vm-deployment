@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 import vsphere_vm_deployment
-from vsphere_vm_deployment.errors import ConfigError, DeploymentError
+from vsphere_vm_deployment.errors import ConfigError, DeploymentError, VmDeployError
 from vsphere_vm_deployment.manifest import GuestSpec, NetworkSpec
 
 
@@ -49,7 +49,7 @@ def test_a_cached_download_matches_a_checksum_written_with_colons(tmp_path, monk
     with_colons = ":".join(sha[i:i + 2] for i in range(0, 64, 2)).upper()
     monkeypatch.setattr(images, "download", lambda *a, **k: pytest.fail("downloaded again"))
     assert images._cached_or_download("https://example.com/img.iso", dest, with_colons, _no_progress,
-                                      _no_progress) == (sha, "cached copy re-verified")
+                                      _no_progress)[:2] == (sha, "cached copy re-verified")
 
 
 # ------------------------------------------------------------------------------------------ transfers
@@ -218,7 +218,7 @@ def test_every_earlier_copy_of_the_iso_is_considered_and_a_failed_copy_means_an_
     monkeypatch.setattr(isolib, "ensure_copied", locked)
     fake = _reuse_fake()
     assert not d.Deployment._reuse_uploaded_iso(fake, 10) and fake.plan.iso_datastore_path is None
-    assert any("uploading instead" in n for n in fake.notes)
+    assert fake.notes == [f"Copying {elsewhere.full} failed (Copy ISO failed: the file is locked); uploading instead."]
 
 
 def test_a_copy_is_genuine_only_when_its_whole_content_has_the_images_checksum():
@@ -295,7 +295,6 @@ def test_an_iso_copy_is_deleted_in_its_own_datacenter(monkeypatch, caplog):
     deleted = []
     fm = NS(DeleteDatastoreFile_Task=lambda name, datacenter: deleted.append((datacenter, name)) or "task")
     monkeypatch.setattr(isocopies, "wait_task", lambda task, **k: None)
-    monkeypatch.setattr(isocopies, "delete_empty_folder", lambda *a: False)
     conn, inv = NS(content=NS(fileManager=fm)), NS(datacenters=dcs)
     isocopies.delete(conn, inv, "[vsanDatastore] vmdeploy-iso/a.iso", "Site-B")
     assert deleted == [("Site-B", "[vsanDatastore] vmdeploy-iso/a.iso")]
@@ -342,7 +341,7 @@ def test_a_datastore_file_read_earlier_is_reused_only_while_it_is_the_same_file(
               _datacenter_of=lambda name: NS(obj=None), _datastore_http=lambda full: (None, "/folder/a.iso", {}))
 
     def read(**k):
-        return d.Deployment._read_datastore_file(fake, "[ds1] iso/a.iso", None, dest=cached, **k)
+        return d.Deployment._read_datastore_file(fake, "[ds1] iso/a.iso", _no_progress, dest=cached, **k)
 
     # With a known SHA-256: the stale copy is read again; the matching one is used.
     assert read(expected_sha=want.upper()).read_bytes() == content and len(reads) == 1
@@ -484,7 +483,7 @@ def test_the_image_step_never_shows_a_urls_password_or_token(monkeypatch):
 
     started = []
     view = NS(start=lambda key, detail=None: started.append(detail), steps={"image": NS(weight=1)})
-    fake = NS(view=view, o=NS(sha256=None), m=NS(image=NS(sha256=None)), p=None,
+    fake = NS(view=view, _earlier_image_sha256=lambda: None, o=NS(sha256=None), m=NS(image=NS(sha256=None)), p=None,
               _choose_image_source=lambda: ("url", "https://user:s3cret@example.com/x.iso?X-Amz-Signature=tok3n"))
     monkeypatch.setattr(d, "resolve", lambda *a, **k: (_ for _ in ()).throw(Stop()))
     with pytest.raises(Stop):
@@ -537,14 +536,14 @@ def test_iso_copies_are_never_judged_unused_when_the_vms_cannot_be_read():
     content = NS(rootFolder=None, viewManager=NS(CreateContainerView=lambda *a: NS(Destroy=lambda: None)),
                  propertyCollector=NS(RetrievePropertiesEx=boom))
     with pytest.raises(DeploymentError, match="nothing was deleted"):
-        isocopies.iso_users(NS(content=content))
+        isocopies.iso_usage(NS(content=content))
 
 
 def test_destroy_keeps_the_iso_copy_when_its_users_cannot_be_read(monkeypatch):
     from vsphere_vm_deployment import cli, isocopies
 
     warned = []
-    monkeypatch.setattr(isocopies, "iso_users", lambda conn: (_ for _ in ()).throw(
+    monkeypatch.setattr(isocopies, "iso_usage", lambda conn: (_ for _ in ()).throw(
         DeploymentError("Could not read which VMs use the ISO copies; nothing was deleted.")))
     monkeypatch.setattr(cli, "warn", warned.append)
     cli._offer_iso_cleanup(None, None, [(None, "[ds] vmdeploy-iso/a.iso")], None)
@@ -664,6 +663,17 @@ def test_the_api_version_request_uses_the_verified_connection(monkeypatch):
     monkeypatch.setattr(c.pyvim_connect, "__FindSupportedVersion", find, raising=False)
     ctx = object()
     assert c._supported_version("vc.example.internal", 443, ctx) == "vim.version.v8_0_3_0" and seen["ctx"] is ctx
+
+
+def test_a_pyvmomi_without_the_function_for_the_api_version_is_named(monkeypatch):
+    """The function is private to pyVmomi. Without it, the sign-in ended as "a bug in vmdeploy"."""
+    from vsphere_vm_deployment import connection as c
+
+    assert hasattr(c.pyvim_connect, "__FindSupportedVersion")  # the installed version has it
+    monkeypatch.delattr(c.pyvim_connect, "__FindSupportedVersion")
+    with pytest.raises(VmDeployError, match="installed pyVmomi") as e:
+        c._supported_version("vc.example.internal", 443, object())
+    assert "You were not signed in" in e.value.hint
 
 
 def test_no_code_ever_creates_an_unverified_tls_context():

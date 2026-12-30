@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import enum
 import logging
 import os
 import ssl
@@ -10,10 +13,11 @@ from dataclasses import dataclass, field
 
 from pyVim import connect as pyvim_connect
 from pyVmomi import vim, vmodl
+from pyVmomi.VmomiSupport import ManagedObject
 
 from . import credentials
 from .auth import exchange_for_saml, idp_token
-from .errors import AuthError, LicenseRestricted, VmDeployError
+from .errors import AuthError, CredentialsRejected, LicenseRestricted, VmDeployError
 from .logsetup import register_secret
 from .profiles import AUTH_DESCRIPTIONS, AuthMethod, Profile
 from .trust import TrustDecision, TrustManager, certificate_failure
@@ -82,7 +86,12 @@ class Connection:
 def _supported_version(host: str, port: int, ssl_context: ssl.SSLContext) -> str:
     """Negotiate the vim25 API version (/sdk/vimServiceVersions.xml) over the same verified or pinned connection
     as the sign-in: TLS validation is never switched off, not even for this public metadata."""
-    find = getattr(pyvim_connect, "__FindSupportedVersion")
+    # A private function of pyVmomi (its SmartConnect calls it the same way), so a later version may not have it.
+    find = getattr(pyvim_connect, "__FindSupportedVersion", None)
+    if find is None:
+        raise VmDeployError("The installed pyVmomi is a version that vmdeploy does not work with yet: it has no function "
+                            "that vmdeploy needs to ask the server for its API version.",
+                            hint="You were not signed in. Install an earlier pyVmomi, 9.0 or later, and report this.")
     version = find("https", host, port, "/sdk", pyvim_connect.GetServiceVersions("vim25"), ssl_context,
                    None, 80, None)
     if version is None:
@@ -135,12 +144,55 @@ def clone_session(conn: Connection) -> Connection:
                       managed_by=conn.managed_by)
 
 
+def bound_to(conn: Connection, value, _made: dict | None = None):
+    """A copy of `value` (a plan, an inventory, or lists and such of them) whose server objects make their calls over
+    `conn`. An object keeps the session it was read with: without this, a builder with a session of its own would still
+    create its VM, and own the VM's import, over the session all builders share."""
+    if value is None or isinstance(value, str | int | float | set | frozenset | enum.Enum):  # sets hold names only
+        return value
+    made = {} if _made is None else _made
+    if id(value) in made:  # one copy of each, so what was the same object still is
+        return made[id(value)][0]
+
+    def keep(new):
+        made[id(value)] = (new, value)  # with the original: its id is not used again while this lasts
+        return new
+
+    if isinstance(value, ManagedObject):
+        return keep(type(value)(value._moId, conn.si._stub, value._serverGuid))  # noqa: SLF001
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        new = keep(copy.copy(value))
+        for f in dataclasses.fields(value):
+            object.__setattr__(new, f.name, bound_to(conn, getattr(value, f.name), made))
+        return new
+    if type(value) is dict:
+        new = keep({})
+        new.update((k, bound_to(conn, v, made)) for k, v in value.items())
+        return new
+    if type(value) is list:
+        new = keep([])
+        new.extend(bound_to(conn, v, made) for v in value)
+        return new
+    if type(value) is tuple:
+        return keep(tuple(bound_to(conn, v, made) for v in value))
+    return value
+
+
+def keep_alive(conn: Connection) -> None:
+    """A call that changes nothing, so that the server does not end the session as idle. Never fails."""
+    try:
+        conn.si.CurrentTime()
+    except Exception as e:  # noqa: BLE001 - whoever needs the session next finds out (ensure_session)
+        log.debug("could not keep the session with %s alive: %s", conn.profile.endpoint, e)
+
+
 _session_lock = threading.Lock()
 
 
 def ensure_session(conn: Connection, prompter: Prompter | None = None) -> bool:
     """Sign in again when vCenter or ESXi has ended the session: it does after it has been idle for a while (30
-    minutes by default), e.g. while a review waits for an answer. Returns True when it signed in again. It signs in
+    minutes by default), e.g. during a long download or while a review waits for an answer. Returns True when it signed
+    in again. It signs in
     over the same connection, so the objects already read (hosts, datastores, folders) keep working.
 
     With an interactive prompter (a person just confirmed a review), the password is asked again: whoever is at
@@ -175,8 +227,8 @@ def ensure_session(conn: Connection, prompter: Prompter | None = None) -> bool:
 def _sign_in_again(conn: Connection, prompter: Prompter, user: str, attempts: int = 3) -> None:
     """Ask for the password again (never the one kept from the start), over the same connection."""
     with prompter.section("Sign in again"):
-        warn(f"The session with {conn.profile.endpoint} ended while waiting for your answer (vCenter and ESXi end "
-             "idle sessions). Nothing has been changed. Type the password to go ahead, or press Ctrl+C to cancel.")
+        warn(f"The session with {conn.profile.endpoint} ended in the meantime (vCenter and ESXi end idle sessions). "
+             "Nothing has been changed. Type the password to go ahead, or press Ctrl+C to cancel.")
         for attempt in range(1, attempts + 1):
             pwd = prompter.password(f"Password for {user}:")
             register_secret(pwd)
@@ -287,39 +339,73 @@ def _federated_login(profile: Profile, prompter: Prompter,
                 prompter.password("Paste the access token from your identity provider:",
                                   field_name="VMDEPLOY_ACCESS_TOKEN")
             id_tok = os.environ.get("VMDEPLOY_ID_TOKEN") or prompter.text(
-                "Paste the ID token (optional, press Enter to skip):", default="", assume_default=True) or None
+                "Paste the ID token (optional, press Enter to skip):", default="", assume_default=True,
+                secret=True) or None
             register_secret(access)
             register_secret(id_tok)
             user = "(token)"
+            used = None
         else:
             if not profile.oauth:
                 raise AuthError(f"Profile '{profile.name}' uses {profile.auth.value} but has no OAuth settings.",
                                 hint="Re-create it with `vmdeploy profile add` and choose federated sign-in.")
-            secret, secret_src = (None, "prompt")
             if profile.auth == AuthMethod.OAUTH_CLIENT_CREDENTIALS:
-                secret, secret_src = _get_secret(profile, prompter, "client_secret", "OAuth client secret:")
-                register_secret(secret)
-                access, id_tok = idp_token(profile.oauth.token_url, profile.oauth.client_id,
-                                           grant="client_credentials", scope=profile.oauth.scope,
-                                           client_secret=secret)
                 user = profile.oauth.client_id
             else:
                 user = profile.username or prompter.text("Username (UPN, e.g. user@contoso.com):",
                                                          field_name="profile.username")
-                pwd, pwd_src = _get_secret(profile, prompter, "password", f"Password for {user}:")
-                register_secret(pwd)
-                access, id_tok = idp_token(profile.oauth.token_url, profile.oauth.client_id, grant="password",
-                                           scope=profile.oauth.scope, username=user, password=pwd)
-                _maybe_store(profile, prompter, "password", pwd, pwd_src)
-            if secret:
-                _maybe_store(profile, prompter, "client_secret", secret, secret_src)
+            access, id_tok, used = _identity_provider_login(profile, prompter, user)
         saml = exchange_for_saml(decision, access, id_tok)
         try:
             si = _raw_connect(profile, decision, saml=saml)
-        except (vim.fault.InvalidLogin, vmodl.MethodFault) as e:
-            raise AuthError(f"vCenter rejected the SAML token: {getattr(e, 'msg', e)}") from e
+        except vim.fault.HostConnectFault as e:  # no answer to the sign-in: it says nothing about the token
+            raise AuthError(f"Could not connect to {profile.endpoint}: {e.msg}") from e
+        except vmodl.MethodFault as e:  # e.g. InvalidLogin
+            raise AuthError(f"vCenter rejected the SAML token: {getattr(e, 'msg', None) or type(e).__name__}") from e
+        if used:  # only now: the identity provider and vCenter have both accepted the sign-in
+            _maybe_store(profile, prompter, *used)
         prompter.record("Signed in as", user)
         return si, user
+
+
+def _identity_provider_login(profile: Profile, prompter: Prompter,
+                             user: str) -> tuple[str, str | None, tuple[str, str, str]]:
+    """(access token, ID token or None, (kind, secret, source) as _maybe_store takes them) from the profile's identity
+    provider.
+
+    A saved secret that the provider rejects is kept: providers give the same answer for other reasons too (MFA, a
+    locked account, a policy), and deleting a valid one cannot be undone. A person is asked for a new one, which
+    replaces the saved one once the whole sign-in has succeeded; an unattended run stops and says what to do."""
+    oauth = profile.oauth
+    if profile.auth == AuthMethod.OAUTH_CLIENT_CREDENTIALS:
+        kind, what, question = "client_secret", "client secret", "OAuth client secret:"
+    else:
+        kind, what, question = "password", "password", f"Password for {user}:"
+
+    def request(secret: str) -> tuple[str, str | None]:
+        register_secret(secret)
+        if kind == "client_secret":
+            return idp_token(oauth.token_url, oauth.client_id, grant="client_credentials", scope=oauth.scope,
+                             client_secret=secret)
+        return idp_token(oauth.token_url, oauth.client_id, grant="password", scope=oauth.scope, username=user,
+                         password=secret)
+
+    secret, source = _get_secret(profile, prompter, kind, question)
+    try:
+        access, id_tok = request(secret)
+    except CredentialsRejected as e:
+        if source != "keychain":
+            raise
+        if not prompter.interactive:
+            raise AuthError(f"{e.message} The {what} saved in the OS keychain for profile '{profile.name}' was used; "
+                            "it has not been deleted.",
+                            hint=f"If the {what} has changed, sign in once without --yes to enter the new one, or "
+                                 f"delete the saved one with `vmdeploy forget-secret {profile.name}`. {e.hint}") from e
+        warn(f"{e.message} The {what} saved in the OS keychain was used. {e.hint} Enter the {what} to try again; it "
+             "replaces the saved one after a successful sign-in, and until then nothing is deleted.")
+        secret, source = prompter.password(question), "prompt"
+        access, id_tok = request(secret)
+    return access, id_tok, (kind, secret, source)
 
 
 # ---------------------------------------------------------------------------------------------- checks

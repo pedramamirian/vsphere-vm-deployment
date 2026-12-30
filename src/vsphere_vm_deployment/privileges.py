@@ -34,6 +34,71 @@ def known_privilege_ids(conn: Connection) -> set[str] | None:
     return ids or None  # an empty list means the server does not expose privileges (e.g. a simulator)
 
 
+def none_exposed(conn: Connection) -> bool:
+    """Does this server not list any privileges at all (e.g. a simulator)? Then nothing can be checked, which is not
+    the same as a check that failed: False when the list cannot be read."""
+    try:
+        return not conn.content.authorizationManager.privilegeList
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def reads_whole_inventory(conn: Connection) -> bool | None:
+    """Does this account have read access at the top of the inventory, and so (unless a permission further down takes
+    it away) see every VM? None: that could not be checked. True on a server without privileges (a simulator)."""
+    if none_exposed(conn):
+        return True
+    try:
+        content = conn.content
+        return not _lacking(content.authorizationManager, content.sessionManager.currentSession.key,
+                            content.rootFolder, ["System.Read"], set())
+    except Exception as e:  # noqa: BLE001
+        log.debug("HasPrivilegeOnEntities failed: %s", e)
+        return None
+
+
+UNREAD = ("This account's privileges could not be read, so whether it may do all of this was not checked. If one is "
+          "missing, vCenter or ESXi refuses that step.")
+
+
+# Used only once the new VM is complete, or not at all for it: lacking one of these cannot leave a replacement
+# without either VM.
+_AFTER_CREATION = {"VirtualMachine.Interact.PowerOn", "VirtualMachine.Interact.ConsoleInteract",
+                   "VirtualMachine.State.CreateSnapshot"}
+_FOR_AN_ISO = {"VirtualMachine.Interact.SetCDMedia", "VirtualMachine.Interact.DeviceConnection"}
+_TO_DELETE = ["VirtualMachine.Inventory.Delete", "VirtualMachine.Interact.PowerOff"]
+
+
+def replace_problems(conn: Connection, vm, targets: dict[str, object], *, iso: bool,
+                     missing: dict[str, list[str]] | None) -> list[str]:
+    """Why `vm` must not be deleted to make room for a new VM on `targets`, as far as the account's privileges
+    tell: a new VM vCenter then refuses would leave neither. `missing`: check(conn, targets). Privileges that
+    cannot be read count as missing, unless the server has none to read."""
+    if none_exposed(conn):
+        return []
+    unread = "this account's privileges could not be read, and an existing VM is only deleted once they were checked"
+    if missing is None:
+        return [unread]
+    late = _AFTER_CREATION if iso else _AFTER_CREATION | _FOR_AN_ISO
+    out = []
+    for group, ids in missing.items():
+        if needed := [i for i in ids if i not in late]:
+            out.append(f"creating the new VM would fail after the old one is deleted: missing privileges on "
+                       f"{group.replace('_', ' ')}: {', '.join(needed)}")
+    try:
+        session_key = conn.content.sessionManager.currentSession.key
+        # asked about the VM itself: vCenter looks at the folder for a privilege it checks on the parent
+        result = conn.content.authorizationManager.HasPrivilegeOnEntities(entity=[vm], sessionId=session_key,
+                                                                          privId=_TO_DELETE)
+        lacking = [a.privId for r in result for a in r.privAvailability if not a.isGranted]
+    except Exception as e:  # noqa: BLE001
+        log.debug("HasPrivilegeOnEntities failed: %s", e)
+        return [*out, unread]
+    if lacking:
+        out.append(f"this account may not delete the existing VM (missing {', '.join(lacking)})")
+    return out
+
+
 def _on_parent(conn: Connection) -> set[str]:
     """Privileges the server checks on the *parent* of an object (AuthorizationPrivilege.onParent), e.g.
     VirtualMachine.Inventory.Delete: deleting a VM needs it on the folder holding the VM. Asking about such a

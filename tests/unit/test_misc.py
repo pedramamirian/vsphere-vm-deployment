@@ -50,8 +50,8 @@ def test_profile_store_roundtrip(isolated_dirs):
     assert store.default_name() == "lab"
     assert store.get("sso").oauth.client_id == "abc"
     store.set_default("sso")
-    store.remove("sso")
-    assert store.default_name() == "lab"
+    assert store.remove("sso") is True
+    assert store.default_name() is None  # "lab" is another server: only chosen, never taken over silently
     with pytest.raises(ConfigError):
         store.get("sso")
     text = (isolated_dirs / "cfg" / "profiles.yaml").read_text()

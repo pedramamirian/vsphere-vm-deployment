@@ -44,8 +44,14 @@ for everything below.
 
 - Profiles **never** contain passwords or client secrets.
 - With *"Save … in the OS keychain"* enabled, the secret is stored after the first **successful** sign-in in
-  Windows Credential Manager, macOS Keychain, or the Linux Secret Service. A stored password that stops
-  working is removed automatically. Remove one manually with `vmdeploy forget-secret <profile>`.
+  Windows Credential Manager, macOS Keychain, or the Linux Secret Service. For federated sign-in that means that both
+  the identity provider and vCenter have accepted it. Remove one manually with `vmdeploy forget-secret <profile>`.
+- When a stored secret is refused:
+  - `password` sign-in: a password that vCenter or ESXi rejects as wrong is removed from the keychain.
+  - Federated sign-in: it is **kept**, because identity providers give the same answer for other reasons too (MFA, a
+    locked account, a policy). You are asked for a new one, which replaces it after a successful sign-in. With `--yes` the
+    run stops and says how to replace it. Any other failure (no connection, a provider error) never asks for another one.
+- Credentials are sent only to the token URL in the profile: a redirect to any other address is refused.
 - A saved secret is only ever used for the server, port, account, sign-in method, token endpoint and client ID
   it was saved for: change any of them in the profile and you are asked again.
 - For automation, the environment variables `VMDEPLOY_PASSWORD`, `VMDEPLOY_CLIENT_SECRET`,
@@ -61,12 +67,14 @@ fingerprint, reminds you that first-use trust does not prove identity, and asks:
 `1) Trust for this session   2) Trust and remember   3) Trust this vCenter's root CA (…)   4) Cancel [default]`
 
 - **Trust for this session**: used for this run only; saved trust is not changed.
-- **Trust and remember**: the exact certificate is pinned. If the server later presents a *different*
-  certificate, you get a warning showing the previously trusted fingerprint and must decide again.
+- **Trust and remember**: the exact certificate is pinned. If the server later presents a *different* certificate, every
+  command stops with both fingerprints and sends nothing. That is so even when your operating system or a saved root CA
+  would accept the new one: the certificate you chose is the more specific rule. `vmdeploy trust add <host>` replaces it.
 - **Trust this vCenter's root CA** (vCenter only): downloads the CA bundle vCenter publishes, over a connection
-  pinned to the certificate shown, and saves it only if it validates that certificate on its own. It also covers
-  vCenter's ESXi hosts and certificate renewals. Not offered for a certificate that has changed, nor for one that
-  does not list the name you connected by: no CA can make a certificate valid for a name it does not list.
+  pinned to the certificate shown, and saves it only if it validates that certificate on its own. It counts for this
+  vCenter, also after a renewal, and for the ESXi hosts it sends uploads to (below), and for no other server. Not offered
+  for a certificate that does not list the name you connected by: no CA can make a certificate valid for a name it does not
+  list.
 - **Cancel** (default, also on Enter): disconnect before any credentials are sent.
 
 If the certificate does not list the name you connected by (common when vCenter was installed with its IP
@@ -75,15 +83,56 @@ server, use that one instead, in the profile too; if you do not, be careful: it 
 
 Pinned certificates are enforced by the TLS layer on every connection, not just the first.
 
-During an OVA import, vCenter reports each ESXi host's certificate thumbprint over the already-trusted vCenter
-session; a host presenting exactly that certificate is trusted for the transfer automatically.
+Three things are easily taken for one another:
+
+| | What was checked | What it says |
+|---|---|---|
+| *validated* (`doctor`) | The certificate's chain, up to a CA that your OS or this vCenter's saved root CA vouches for, and the name you connected by | The server is who it says, as far as that CA is right |
+| *pinned* (`doctor`) | It is exactly the certificate you accepted, gave the fingerprint of, or vCenter reported | It is the same server as then. No CA vouches for it, and its name is not checked |
+| The certificate shown at the prompt, or in an error | Nothing | Only what was presented: compare the fingerprint elsewhere |
+
+**ESXi hosts that receive an upload.** During an OVA import, vCenter names the host the disks go to, over its verified
+connection, and reports the thumbprint of that host's certificate.
+
+- **If vCenter reports a thumbprint, the host's certificate must have it**, on every connection of the upload. That is so
+  too when you remembered another certificate for the host, when your operating system trusts the one it presents, and when
+  the host was accepted earlier in the same run. If it differs, the upload is stopped and nothing is sent to the host. You
+  are not asked, and no option changes that. A certificate that matches is accepted for this run, unless you remembered
+  another one: then `vmdeploy trust add <host>` is needed first, and the plan already says so.
+- **If vCenter reports none**, in this order: a certificate you remembered for the host must match; one that your operating
+  system trusts for that name is accepted; vCenter's saved root CA counts for the host if vCenter lists the host in its
+  inventory (by name or management address) and the certificate is valid for the name; otherwise you are asked (refused with
+  `--yes`).
+
+Having a certificate of the same CA is never enough. An ESXi host you sign in to directly, also one that vCenter manages, is
+accepted as at the sign-in: by its certificate, the one you remembered, or its fingerprint. No vCenter vouches for it then. If
+the upload it asks for names a thumbprint, the certificate must fit that too. This only shows that the host does not
+contradict itself; it is no second opinion on who the host is.
+
+**When vCenter still has the thumbprint of an old certificate**, e.g. after a host's certificate was replaced on the host
+itself, uploads to that host stop with `vCenter reports another certificate for this host than the one it presents`. (Up to
+0.2.0 they went ahead when the operating system trusted the new one.) Compare the certificate with the host's own, on its
+console or in the Host Client. If it is right, reconnect the host in the vSphere Client, so that vCenter takes over the new
+one. With `--replace`, the hosts are tried before the existing VM is deleted, and what cannot be checked stops the
+replacement: see [Replacing a VM](../README.md#replacing-a-vm).
 
 Optional: `vmdeploy trust add <vcenter> --vcenter-ca` downloads vCenter's root CA bundle from
-`https://<vcenter>/certs/download.zip` (Broadcom KB 330833), which also covers the ESXi hosts it manages.
-If the server's own certificate is not trusted yet, you are asked to trust it for that download only (it is
-not remembered), and the command stops before asking anything if the certificate does not list the name you
-gave.
-`vmdeploy trust list` and `vmdeploy trust remove <host:port>` manage saved trust.
+`https://<vcenter>/certs/download.zip` (Broadcom KB 330833). If the server's own certificate is not trusted yet, you are
+asked to trust it for that download only (it is not remembered), or it must match `--trust-fingerprint`. The command stops
+before asking anything if the certificate does not list the name you gave.
+`vmdeploy trust list` shows what is saved and what each root CA counts for; `vmdeploy trust remove <host:port>` forgets it.
 
 In `--yes` (unattended) mode untrusted certificates are refused: answer the prompt once interactively with
-"Trust and remember", or pass `--trust-fingerprint <SHA-256>` after verifying it out-of-band.
+"Trust and remember", or pass `--trust-fingerprint <SHA-256>` after verifying it out-of-band. The option is a requirement
+for the server you sign in to: a certificate with another fingerprint is refused, whoever signed it. The ESXi hosts that
+receive an upload are checked as described above.
+
+An empty or malformed fingerprint stops the command before it connects.
+
+The rules in order: `--trust-fingerprint`, then a remembered certificate, then normal validation (operating system, and for
+a vCenter its own saved root CA), then the question. If you save a vCenter's root CA while its certificate is remembered
+too, the remembered certificate still counts: `vmdeploy trust remove <host:port>` forgets both, then
+`trust add --vcenter-ca` adds the CA alone.
+
+**Root CAs saved with 0.2.0 or earlier** counted for every server. They now count as described above; the entries say which
+vCenter they came from, so nothing has to be saved again. An entry that does not is shown by `trust list` and not used.

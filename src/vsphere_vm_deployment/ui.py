@@ -25,6 +25,7 @@ from typing import Any
 
 import questionary
 from rich.console import Console, Group
+from rich.errors import MarkupError
 from rich.live import Live
 from rich.markup import escape
 from rich.panel import Panel
@@ -37,20 +38,64 @@ from rich.progress import (
     TextColumn,
     TimeRemainingColumn,
 )
+from rich.segment import Segment
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
 from .errors import MissingInput, UserAborted
-from .logsetup import FILE_ONLY, safe_url
+from .logsetup import FILE_ONLY, safe_url, scrub
 from .units import human_size, size_unit
 
 log = logging.getLogger(__name__)
 
+# Terminal control characters (ESC starts a sequence that can move the cursor or hide text) in a name, a note or an
+# error from a server are shown as symbols, never sent to the terminal; so are those that turn the reading direction
+# round (a name could then read as another one) and halves of a character (they cannot be written at all). A new line and
+# a tab stay what they are.
+_CONTROL = {c: 0x2400 + c for c in range(0x20) if c not in (0x09, 0x0A)} | {0x7F: 0x2421} | \
+    dict.fromkeys([*range(0x80, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xD800, 0xE000)], 0xFFFD)
+
+
+def one_line(text: str) -> bool:
+    """Does it show as one line, as it is: without line ends, tabs and the characters above?"""
+    return not any(ord(c) in _CONTROL or c in "\t\n\u2028\u2029" for c in text)
+
+
+class SafeConsole(Console):
+    """A console that never fails on what it is asked to show, and never lets shown text control the terminal.
+
+    Names and messages from servers are escaped where they are put into a line with markup. Should one be missed,
+    showing it must not raise in turn: during a clean-up that would hide the failure being reported."""
+
+    def render_str(self, text: str, **kwargs: Any) -> Text:
+        try:
+            return super().render_str(text, **kwargs)
+        except MarkupError:
+            return super().render_str(text, **{**kwargs, "markup": False})
+
+    def status(self, status: Any, **kwargs: Any):
+        return super().status(self.render_str(status) if isinstance(status, str) else status, **kwargs)
+
+    def render(self, renderable: Any, options: Any = None):
+        for seg in super().render(renderable, options):
+            if seg.control is None and not seg.text.isprintable():
+                seg = Segment(seg.text.translate(_CONTROL), seg.style)
+            yield seg
+
+
+def plain(markup: str) -> str:
+    """A line with markup as the text a reader sees; a line whose markup is broken as it is."""
+    try:
+        return Text.from_markup(markup, emoji=False).plain
+    except MarkupError:
+        return markup
+
+
 # All UI goes to stderr so `--json` output on stdout stays machine-readable.
 # emoji=False: Rich would turn ":AB:" in a colon-separated certificate fingerprint into an emoji, so about 1 in 9
 # fingerprints was shown mangled at the very prompt that asks the user to compare it.
-console = Console(stderr=True, highlight=False, emoji=False)
+console = SafeConsole(stderr=True, highlight=False, emoji=False)
 # Newer questionary releases show a description under the highlighted choice; older ones get titles only.
 _CHOICE_DESCRIPTIONS = "description" in inspect.signature(questionary.Choice.__init__).parameters
 
@@ -257,10 +302,11 @@ class DeploymentView:
         self._refresh()
 
     def fail(self, key: str, detail: str = "") -> None:
-        self.done(key, detail, status="failed")
+        self.done(key, scrub(detail), status="failed")
 
     def note(self, key: str, text: str, style: str = "yellow") -> None:
         """Attach a warning or info line under a step (e.g. 'datastore would be 92% full')."""
+        text = scrub(text)
         self.steps[key].notes.append((style, text))
         words = style.split()  # a blocker (red) or a warning (yellow) keeps its weight in the log
         level = logging.ERROR if "red" in words else logging.WARNING if "yellow" in words else logging.INFO
@@ -431,11 +477,23 @@ def _same(value: Any, saved: Any) -> bool:
         return False
 
 
+def _has_terminal() -> bool:
+    """Can a question be asked? Not when stdin is a pipe or a file, nor when it is closed (None)."""
+    try:
+        return bool(sys.stdin and sys.stdin.isatty())
+    except ValueError:  # closed after the start
+        return False
+
+
 class Prompter:
-    """Interactive questions with a non-interactive mode for `--yes` / CI usage."""
+    """Interactive questions with a non-interactive mode for `--yes` / CI usage.
+
+    Not being able to ask is not the same as being told not to ask: only `--yes` (interactive=False) approves a
+    change in advance. Without a terminal and without `--yes`, a question that needs a "yes" stops the command
+    (require_consent)."""
 
     def __init__(self, interactive: bool, view: DeploymentView | None = None):
-        self.interactive = interactive and sys.stdin.isatty()
+        self.interactive = interactive and _has_terminal()
         self.view = view
         self._requested_interactive = interactive
         # Answers by field name, so "Change my answers" can offer each previous answer as the default.
@@ -449,6 +507,14 @@ class Prompter:
         """Is this question answered by someone: a person, or the run a retry repeats? Otherwise a default is
         taken where one is sensible (--yes)."""
         return self.interactive or field_name in self.replay
+
+    def require_consent(self, action: str) -> None:
+        """Before a change that nobody is asked about here: stop unless someone can still be asked, or `--yes`
+        approved it. `action` starts the message, e.g. "Deleting web01"."""
+        if self.interactive or not self._requested_interactive:
+            return
+        raise MissingInput(f"{action} needs your confirmation, and there is no terminal to ask in.",
+                           hint="Run it in a terminal, or add --yes to go ahead without being asked.")
 
     def start_revision(self) -> None:
         """Ask the questions again with this pass's answers as the defaults."""
@@ -496,7 +562,7 @@ class Prompter:
             else:
                 hint = (f"Set `{field_name}` in your manifest or pass it on the command line."
                         if field_name else "Run without --yes to answer interactively.")
-            if self._requested_interactive and not sys.stdin.isatty():
+            if self._requested_interactive and not _has_terminal():
                 hint += " (stdin is not a terminal, so interactive prompts are unavailable.)"
             raise MissingInput(f"A value is needed for: {question}", hint=hint)
 
@@ -510,7 +576,7 @@ class Prompter:
         try:
             with pause, self._waiting():
                 answer = q.unsafe_ask()  # raises on Ctrl-C (ask() also printed its own "Cancelled by user")
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError):  # EOFError: Ctrl-D while nothing is typed, or the terminal is gone
             raise UserAborted("Cancelled by user.") from None
         if answer is None:
             raise UserAborted("Cancelled by user.")
@@ -530,8 +596,9 @@ class Prompter:
             if default is not None and assume_default:
                 return default
             self._need(field_name, question)
-        if secret:  # never remembered
-            return self._ask(questionary.password(question, validate=validate or (lambda v: bool(v) or "Required")))
+        if secret:  # never remembered; with a default (""), it may be left empty
+            required = (lambda v: bool(v) or "Required") if default is None else (lambda v: True)
+            return self._ask(questionary.password(question, validate=validate or required))
         default = self._prev(field_name, default)
         return self._keep(field_name, self._ask(questionary.text(question, default=default or "", validate=validate)))
 
@@ -540,13 +607,16 @@ class Prompter:
 
     def confirm(self, question: str, *, default: bool = False, field_name: str = "",
                 assume: bool | None = None) -> bool:
-        """`assume` is what non-interactive mode answers; None means non-interactive must fail."""
+        """`assume` is what `--yes` answers; None means it must fail. Without a terminal and without `--yes`, a
+        "yes" is never assumed: the command stops instead."""
         got = self._replayed(field_name, question, lambda v: v if isinstance(v, bool) else _NO_FIT)
         if got is not _NO_FIT:
             return got
         if not self.interactive:
             if assume is None:
                 self._need(field_name, question)
+            if assume:
+                self.require_consent(f"'{question}'")
             return bool(assume)
         # Typed, never a single keypress: questionary's confirm took the first y/n anywhere in stray typing and
         # Enter took the default, so a question could be answered by accident. Only yes/y/no/n are accepted.
@@ -700,10 +770,10 @@ def info(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
-    console.print(Text("! ", style="bold yellow") + Text(msg, style="yellow"))
+    console.print(Text("! ", style="bold yellow") + Text(scrub(msg), style="yellow"))
 
 
 def error(msg: str, hint: str | None = None) -> None:
-    console.print(Text("✖ ", style="bold red") + Text(msg, style="red"))
+    console.print(Text("✖ ", style="bold red") + Text(scrub(msg), style="red"))
     if hint:
-        console.print(Text("  hint: ", style="bold") + Text(hint))
+        console.print(Text("  hint: ", style="bold") + Text(scrub(hint)))

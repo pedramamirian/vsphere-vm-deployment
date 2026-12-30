@@ -20,5 +20,5 @@ vmdeploy ...
 - Image (preset / URL / vendor appliance name):
 
 **Log file**
-The path is printed at the end of every run. Secrets are removed automatically, but please review it
-before attaching.
+`vmdeploy logs` lists the log files, newest first. The path is also printed after a deployment and with most errors.
+Secrets are removed automatically, but please review it before attaching.

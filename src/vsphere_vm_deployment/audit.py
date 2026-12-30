@@ -15,16 +15,21 @@ from pyVmomi import vim
 
 from . import inventory, vmnotes
 from .access import (
+    BY_HAND,
     DEFAULT_ROLE,
     FOLDER_MARKER_FIELD,
     READ_SUFFIX,
     account_exists,
     accounts_named_vmdeploy,
+    attribute_values,
+    custom_values,
     entity_label,
+    listed_permissions,
     load_history,
     same_endpoint,
 )
 from .connection import Connection
+from .privileges import reads_whole_inventory
 from .tasks import wait_task
 from .units import local_date
 
@@ -52,6 +57,10 @@ class Section:
     @property
     def clean(self) -> bool:
         return not self.rows and not self.note
+
+
+def _id(obj) -> str:
+    return obj._moId  # noqa: SLF001
 
 
 def _ours(name: str | None) -> bool:
@@ -97,47 +106,63 @@ def run(conn: Connection) -> list[Section]:
     content = conn.content
     am = content.authorizationManager
     roles = {r.roleId: r for r in am.roleList or []}
+    whole = reads_whole_inventory(conn) is True
     our_role_ids = {rid for rid, r in roles.items() if _ours(r.name) or r.name in (DEFAULT_ROLE, DEFAULT_ROLE + READ_SUFFIX)}
 
     def check_roles(s: Section) -> None:
         for rid in sorted(our_role_ids):
             r = roles[rid]
             s.rows.append((r.name, str(len([p for p in r.privilege or [] if not p.startswith("System.")]))))
-        s.advice = "Remove with `vmdeploy access remove` (add --role-name for a custom role name)."
+        s.advice = ("Listed by name. `vmdeploy access remove` (add --role-name for a custom role name) deletes the ones "
+                    "that are known to be from `access setup`. Manage any other yourself, in the vSphere Client or the "
+                    "ESXi Host Client.")
 
     def check_permissions(s: Section) -> None:
-        for p in am.RetrieveAllPermissions() or []:
+        for p in listed_permissions(am.RetrieveAllPermissions()):
             role = roles.get(p.roleId)
             orphan = role is None
             if p.roleId in our_role_ids or _ours(p.principal.split("\\")[-1]) or orphan:
                 s.rows.append((p.principal, role.name if role else f"(role {p.roleId} no longer exists)",
                                entity_label(p.entity), "yes" if p.propagate else "no"))
         s.advice = "Remove with `vmdeploy access remove`, or in the vSphere Client (the object's Permissions tab)."
+        if not whole:
+            s.note = "There may be more: only permissions on objects this account sees are listed, and it may not see all."
 
     def check_attribute(s: Section) -> None:
         cfm = getattr(content, "customFieldsManager", None)
         field_def = next((f for f in (cfm.field if cfm else []) or [] if f.name == FOLDER_MARKER_FIELD), None)
         if field_def is None:
             return
-        carriers = [obj for obj, props in inventory.collect(conn, vim.ManagedEntity, ["customValue"])
-                    if any(cv.key == field_def.key for cv in props.get("customValue") or [])]
-        s.rows.append((FOLDER_MARKER_FIELD, ", ".join(entity_label(o) for o in carriers) or "nothing (orphaned)"))
-        s.advice = "`vmdeploy access remove` deletes it once no folder uses it."
+        carriers, unread = attribute_values(conn, field_def)
+        s.rows.append((FOLDER_MARKER_FIELD, ", ".join(entity_label(o) for o, _value in carriers)
+                       or ("nothing that this account sees" if whole and not unread else "not known")))
+        s.note = " ".join(([f"Whether {len(unread)} object(s) use it could not be read."] if unread else [])
+                          + (["There may be more: this account may not see every object that uses it."] if not whole else []))
+        s.advice = f"vmdeploy does not delete it. If nobody uses it, {BY_HAND['attribute']}."
 
     def check_folders(s: Section) -> None:
         cfm = getattr(content, "customFieldsManager", None)
         key = next((f.key for f in (cfm.field if cfm else []) or [] if f.name == FOLDER_MARKER_FIELD), None)
-        for _obj, props in inventory.collect(conn, vim.Folder, ["name", "childEntity", "customValue"]):
-            labelled = key is not None and any(cv.key == key for cv in props.get("customValue") or [])
-            if labelled or _ours(props.get("name")):
-                s.rows.append((props.get("name", "?"), "labelled by setup" if labelled else "name only",
-                               str(len(props.get("childEntity") or []))))
-        s.advice = "`vmdeploy access remove` deletes labelled folders once empty; others: the vSphere Client."
+        refused: list = []
+        rows = inventory.collect(conn, vim.Folder, ["name", "childEntity", "customValue"], strict=True, refused=refused)
+        unread = {_id(obj) for obj, _path in refused}
+        for obj, props in rows:
+            # what was refused is not asked for again; what was only left out is
+            values = custom_values(obj, {"customValue": [], **props} if _id(obj) in unread else props) if key is not None else {}
+            if key in values or _ours(props.get("name")):
+                items = props.get("childEntity")
+                if items is None and _id(obj) not in unread:
+                    items = obj.childEntity or []
+                s.rows.append((props.get("name", "?"), "labelled by setup" if key in values else "name only",
+                               "not known" if items is None else str(len(items))))
+        s.note = " ".join(([f"{len(unread)} folder(s) could not be read completely."] if unread else [])
+                          + (["There may be more: this account may not see every folder."] if unread or not whole else []))
+        s.advice = f"vmdeploy does not delete folders. If nobody uses it, {BY_HAND['folder']}."
 
     def check_vms(s: Section) -> None:
         stale = False
-        for _obj, props in inventory.collect(conn, vim.VirtualMachine, ["name", "config.annotation", "runtime.powerState",
-                                                               "runtime.connectionState"]):
+        for _obj, props in inventory.collect(conn, vim.VirtualMachine, [
+                "name", "config.annotation", "runtime.powerState", "runtime.connectionState"], strict=True):
             marked = vmnotes.is_marked(props.get("config.annotation"))
             if marked or _ours(props.get("name")):
                 state = str(props.get("runtime.powerState", "?"))
@@ -146,11 +171,14 @@ def run(conn: Connection) -> list[Section]:
                     state, stale = f"{state}, {cs}", True
                 s.rows.append((inventory.display(props.get("name", "?")), "deployed by vmdeploy" if marked else "name only",
                                state))
-        s.advice = "Delete with `vmdeploy destroy <name>` (or `vmdeploy access remove` for the account's folder)."
+        s.advice = ("Delete with `vmdeploy destroy <name>` (or, while an account still has its access, `vmdeploy access remove "
+                    "--delete-vms` for those that it deployed into its folder).")
         if stale:
             s.advice += (" Orphaned or inaccessible: vCenter lists a VM its host no longer has (for example one "
                          "deleted on the host directly). Remove it in the vSphere Client: right-click > Remove from "
                          "Inventory.")
+        if not whole:
+            s.note = "There may be more: this account may not see every VM."
 
     def check_datastore_files(s: Section) -> None:
         from . import isocopies
@@ -161,7 +189,8 @@ def run(conn: Connection) -> list[Section]:
                                 strict=True)
         registered = {ds_folder((props.get("config.files.vmPathName") or "").rsplit("/", 1)[0]) for _o, props in vms}
         attached = {path for _o, props in vms for path in isocopies.iso_paths(props.get("config.hardware.device"))}
-        for _ds, props in inventory.collect(conn, vim.Datastore, ["name", "summary.accessible", "browser"]):
+        unread = sum(1 for _o, props in vms if not props.get("config.hardware.device"))
+        for _ds, props in inventory.collect(conn, vim.Datastore, ["name", "summary.accessible", "browser"], strict=True):
             if not props.get("summary.accessible"):
                 continue
             name = props["name"]
@@ -185,6 +214,14 @@ def run(conn: Connection) -> list[Section]:
         s.advice = ("VM files that no VM in the inventory uses, e.g. after 'Remove from Inventory' instead of "
                     "'Delete from Disk'. Check them, then delete in the vSphere Client (datastore Files tab). "
                     "Folders of VMs that other tools manage may also appear here.")
+        notes = []
+        if unread and s.rows:
+            notes.append(f"The configuration of {unread} VM(s) could not be read (e.g. their storage is unavailable): "
+                         "files that they use may be listed here. Do not delete anything before that is cleared up.")
+        if not whole:  # besides the first: with that cleared up, the list is not complete yet
+            notes.append("This account may not see every VM and datastore: files of a VM that it does not see may be listed here, "
+                         "and there may be more. Do not delete anything before an administrator who sees everything has checked it.")
+        s.note = " ".join(notes)
 
     def check_sessions(s: Section) -> None:
         for sess in content.sessionManager.sessionList or []:

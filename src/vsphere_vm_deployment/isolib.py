@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from dataclasses import dataclass, field
 
 from pyVmomi import vim, vmodl
 
-from .errors import DeploymentError
+from .errors import DeploymentError, VmDeployError
 from .tasks import fault_message, wait_task
 from .units import human_size
 
@@ -26,6 +27,7 @@ class FolderListError(DeploymentError):
     written there: this is never a reason to try another way of writing to the same folder."""
 
 ISO_FOLDER = "vmdeploy-iso"
+UPLOADING = ".vmdeploy-upload-"  # in the name of an upload until it is complete and gets its own
 
 
 def any_case(*extensions: str) -> tuple[str, ...]:
@@ -232,6 +234,32 @@ def is_vmdeploy_copy(image_name: str, path: str) -> bool:
     return folder == ISO_FOLDER and copy_variant(image_name, fname)
 
 
+def upload_name(stem: str, taken) -> str:
+    """The file name an ISO is uploaded under until it is complete and gets its own. An upload (HTTP PUT) replaces a file
+    of its name. So the name has 128 random bits, drawn right before the upload: nobody else gets it by accident, or
+    knows it before then. One of the names in `taken` is never used. The name does not prove whose file has it later on:
+    whoever may list that folder can read it.
+
+    The server could reserve a name first: a new folder for each upload, or a small file copied to that name without
+    `force`. Either means more calls that can fail, for every upload, and something more on the datastore (that folder,
+    or the small file to copy), only to rule out that two runs draw the same 128 bits at the same moment.
+
+    It is an .iso, so `images prune` lists and `access audit` counts what is left of an upload that broke off, but it is
+    never taken for a finished copy (is_vmdeploy_copy). `stem` says which ISO it is. It is cut: with the random part, a
+    long name could be too long for the datastore."""
+    stem = stem.encode(errors="ignore")[:64].decode(errors="ignore")
+    while (name := f"{stem}{UPLOADING}{secrets.token_hex(16)}.iso") in taken:
+        pass
+    return name
+
+
+def is_upload(path: str) -> bool:
+    """Has this ISO on a datastore a name of upload_name (earlier versions: 8 digits)? Then it is being uploaded right
+    now, or its upload broke off, and it is not offered as an image: it may be incomplete. (One that is complete keeps
+    such a name only when it could not be given its own.)"""
+    return re.search(re.escape(UPLOADING) + r"([0-9a-f]{8}|[0-9a-f]{32})\.iso$", path) is not None
+
+
 def list_folder(ds_obj, ds_name: str, folder: str) -> dict[str, int]:
     """{file name: size} of one datastore folder, in a single search; {} if the folder does not exist. Raises
     DeploymentError when the folder could not be searched: callers that choose where to write must never take a
@@ -251,6 +279,23 @@ def list_folder(ds_obj, ds_name: str, folder: str) -> dict[str, int]:
     except Exception as e:  # noqa: BLE001
         raise FolderListError(f"Could not list [{ds_name}] {folder}: {e}", hint=hint) from e
     return {f.path: (getattr(f, "fileSize", 0) or 0) for f in (res.file if res else []) or []}
+
+
+def left_at(ds_obj, full: str, there: str, unknown: str) -> str:
+    """What to say of `full` after a copy to it failed: `there` if a file is there, nothing if none is, and
+    `unknown` if its folder cannot be listed. That file stays: vSphere deletes whatever has a path at that moment, and
+    the path does not say whose file it is."""
+    ds, path = split(full)
+    folder, _, fname = path.rpartition("/")
+    try:
+        listing = list_folder(ds_obj, ds, folder)
+    except DeploymentError as e:
+        log.warning("could not look for what is left at %s: %s", full, e.message)
+        return unknown
+    if fname not in listing:
+        return ""
+    log.warning("%s is there after the failure: %s bytes", full, listing[fname])
+    return there
 
 
 def copies_in(ds_obj, target: str, size: int | None) -> list[str]:
@@ -290,8 +335,8 @@ def ensure_copied(conn, dc_obj, source_full: str, dest_datastore_obj, dest_full:
     """Copy the ISO to `dest_full` (server-side, within `dc_obj`). Returns (where it is now, how it went).
 
     An earlier copy in the destination folder (the name or a -N variant, same size) is used when `reuse_if(path)`
-    confirms it (the caller checks the content); otherwise the copy goes to an unused name. Nothing is overwritten,
-    and a name taken meanwhile by another deployment is never deleted: another free name is tried."""
+    confirms it (the caller checks the content); otherwise the copy goes to an unused name. Nothing is overwritten or
+    deleted: when another deployment takes the name meanwhile, another free name is tried."""
     dest_ds, dest_path = split(dest_full)
     folder, _, fname = dest_path.rpartition("/")
     fm = conn.content.fileManager
@@ -305,18 +350,17 @@ def ensure_copied(conn, dc_obj, source_full: str, dest_datastore_obj, dest_full:
             if reuse_if(cand):
                 return cand, "copied earlier; checked; reused"
 
-    def remove_partial(attempt: str) -> None:  # our own copy failed part-way: never leave a half-copied ISO
-        d_ds, d_path = split(attempt)
-        d_folder, _, d_name = d_path.rpartition("/")
-        left = _size_on(dest_datastore_obj, d_ds, d_folder, d_name)
-        if left is not None and left != src_size:
-            try:
-                wait_task(fm.DeleteDatastoreFile_Task(name=attempt, datacenter=dc_obj), what="Delete partial copy")
-            except Exception as de:  # noqa: BLE001
-                log.debug("could not delete the partial copy %s: %s", attempt, de)
+    def left_there(attempt: str) -> str:
+        """The sentence to add to the message when our copy to `attempt` failed. A file there can be what the server had
+        written so far or, once the server has removed that (or if it wrote nothing), one that another deployment put
+        there."""
+        return left_at(dest_datastore_obj, attempt,
+                       f"{attempt} may be the unfinished copy: delete it with `vmdeploy images prune` if no other "
+                       "deployment is using it",
+                       f"Whether an unfinished copy is left at {attempt} could not be found out")
 
     dest = _to_free_name(dest_datastore_obj, dest_full, what="Copy ISO", on_progress=on_progress,
-                         on_failure=remove_partial,
+                         after_failure=left_there,
                          start=lambda name: fm.CopyDatastoreFile_Task(
                              sourceName=source_full, sourceDatacenter=dc_obj, destinationName=name,
                              destinationDatacenter=dc_obj, force=False))
@@ -335,12 +379,12 @@ def place_upload(conn, dc_obj, dest_datastore_obj, uploaded_full: str, wanted_fu
 
 
 def _to_free_name(dest_datastore_obj, wanted_full: str, *, start, what: str, on_progress=None,
-                  on_failure=None) -> str:
+                  after_failure=None) -> str:
     """Write `wanted_full`, or the next free -N name, with `start(name)`: a vSphere task that writes `name` with
     force=False, so nothing is ever overwritten. A name another deployment takes in the meantime is left alone and
-    the next one is tried. `on_failure(name)` cleans up after a task this run started that then failed; a call
-    refused before its task started has written nothing, and the file at that name is someone else's. Returns
-    the name written."""
+    the next one is tried. `after_failure(name)` gives the sentence to add to the message, if any, when a task this run
+    started then failed; a call refused before its task started has written nothing, and the file at that name is
+    someone else's. Returns the name written."""
     ds, path = split(wanted_full)
     folder, _, fname = path.rpartition("/")
     for _attempt in range(3):
@@ -353,13 +397,16 @@ def _to_free_name(dest_datastore_obj, wanted_full: str, *, start, what: str, on_
         except Exception as e:
             if _already_exists(e):
                 continue  # another deployment took the name just now: theirs is left alone
-            if task is not None and on_failure is not None:
-                on_failure(attempt)
+            left = after_failure(attempt) if task is not None and after_failure is not None else ""
+            err = e
             if isinstance(e, vmodl.MethodFault):  # refused by the server: reported like a failed task
                 err = DeploymentError(f"{what} failed: {fault_message(e)}")
                 err.fault = e
-                raise err from e
-            raise
+            if left and isinstance(err, VmDeployError):
+                err.add(left)
+            if err is e:
+                raise
+            raise err from e
     raise DeploymentError(f"Could not find a free name for {fname} in [{ds}] {folder}.",
                           hint="Other deployments are writing the same ISO there; try again in a moment.")
 
@@ -388,11 +435,6 @@ def _stat(conn, dc_obj, full: str) -> tuple[int, str | None] | None:
     ds = next((d for d in dc_obj.datastore if d.name == ds_name), None)
     folder, _, fname = path.rpartition("/")
     return _stat_on(ds, ds_name, folder, fname) if ds else None
-
-
-def _size_on(ds_obj, ds_name: str, folder: str, fname: str) -> int | None:
-    found = _stat_on(ds_obj, ds_name, folder, fname)
-    return found[0] if found else None
 
 
 def _stat_on(ds_obj, ds_name: str, folder: str, fname: str) -> tuple[int, str | None] | None:

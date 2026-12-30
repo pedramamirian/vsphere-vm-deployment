@@ -23,7 +23,7 @@ sections 2.1 (hardware requirements) and 3.2.1.1 (ESXi VM setup and settings).
 | Guest OS | Linux / Ubuntu 64-bit | `ubuntu64Guest` |
 | CPU | Expose hardware assisted virtualization ON; Expose IOMMU ON | Both on (IOMMU needs UEFI and VM version 14 or later) |
 | Firmware | ESXi 8.0 or later: EFI, Secure Boot unchecked | UEFI, Secure Boot off |
-| Disk | "Thick Provisioned eagerly" recommended; servers at least 500 GB | Eager-zeroed is the default (marked "recommended by EVE-NG 7"); thin can be chosen |
+| Disk | "Thick Provisioned eagerly" recommended; servers at least 500 GB | Eager-zeroed is the default (marked "EVE-NG recommends"); thin can be chosen |
 | Network adapter | VMXNET3 | VMXNET3 |
 | Portgroup security | Promiscuous mode, forged transmits and MAC changes set to Accept, on the portgroup and vSwitch | Read-only check: a warning names any that are set to Reject. vmdeploy does not change network settings. |
 

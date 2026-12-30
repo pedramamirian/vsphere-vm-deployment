@@ -1,7 +1,10 @@
 import hashlib
 
 import pytest
+from typer.testing import CliRunner
 
+from vsphere_vm_deployment import images
+from vsphere_vm_deployment.cli import app
 from vsphere_vm_deployment.errors import ChecksumMismatch, ConfigError, ImageError
 from vsphere_vm_deployment.images import (
     Preset,
@@ -85,3 +88,93 @@ def test_local_image_checksum(isolated_dirs):
 def test_local_missing(isolated_dirs):
     with pytest.raises(ConfigError, match="not found"):
         resolve("local", "nope.ova", sha256=None, prompter=Prompter(False), progress_factory=lambda d, t: (lambda n: None))
+
+
+# ------------------------------------------------------------------- the SHA-256 the user gives, for a preset
+NEWEST = b"noble20261001"  # the bytes whose SHA-256 INDEX publishes for the newest LTS
+PUBLISHED = hashlib.sha256(NEWEST).hexdigest()
+OTHER = hashlib.sha256(b"an earlier build").hexdigest()
+
+
+@pytest.fixture
+def publisher(monkeypatch, web):
+    """Canonical's metadata and download site; `served` is what a download gives, `downloads` counts them."""
+    url = "https://cloud-images.ubuntu.com/releases/noble/release-20261001/ubuntu-24.04-server-cloudimg-amd64.ova"
+
+    class Site(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            web.serve(url, value)
+
+        def __getitem__(self, key):
+            return web.urls if key == "downloads" else super().__getitem__(key)
+
+    site = Site()
+    site["served"] = NEWEST
+    monkeypatch.setattr(images, "http_get_json", lambda *a, **k: INDEX)
+    monkeypatch.setenv("COLUMNS", "200")
+    return site
+
+
+def preset(sha256=None):
+    return resolve("preset", "ubuntu-lts", sha256=sha256, prompter=None,
+                   progress_factory=lambda what, total: (lambda n: None))
+
+
+def test_a_presets_build_must_have_the_sha256_the_user_gave(publisher):
+    """It was ignored without a word: the newest build was deployed whatever build had been asked for."""
+    with pytest.raises(ChecksumMismatch) as e:
+        preset(OTHER)
+    assert OTHER in e.value.message and PUBLISHED in e.value.message and "24.04 LTS" in e.value.message
+    assert "--url" in e.value.hint and publisher["downloads"] == []
+    assert preset().path.read_bytes() == NEWEST  # in the cache now: the answer stays the same
+    with pytest.raises(ChecksumMismatch):
+        preset(OTHER)
+    pasted = ":".join(PUBLISHED[i:i + 2] for i in range(0, 64, 2)).upper()
+    img = preset(pasted)
+    assert img.sha256 == PUBLISHED and "Canonical's published value and the value you supplied" in img.integrity
+    assert "you supplied" not in preset().integrity and len(publisher["downloads"]) == 1
+
+
+def test_the_users_sha256_never_replaces_the_publishers(publisher):
+    publisher["served"] = b"not what Canonical published"
+    with pytest.raises(ChecksumMismatch):  # the user vouches for the file that is served; Canonical does not
+        preset(hashlib.sha256(publisher["served"]).hexdigest())
+    assert publisher["downloads"] == []
+    with pytest.raises(ChecksumMismatch):  # both agree on the build, and the download is something else
+        preset(PUBLISHED)
+    assert not [f for f in (images.cache_dir() / "presets").rglob("*.ova*")]
+
+
+@pytest.mark.parametrize("given", [OTHER, "", "   ", "abc123"])
+def test_images_pull_stops_at_a_sha256_it_cannot_confirm(publisher, given):
+    r = CliRunner().invoke(app, ["images", "pull", "--preset", "ubuntu-lts", "--sha256", given])
+    assert r.exit_code != 0 and "Ready" not in r.output and publisher["downloads"] == []
+
+
+def test_an_empty_sha256_is_refused_before_the_deployment_starts(publisher):
+    r = CliRunner().invoke(app, ["deploy", "--preset", "ubuntu-lts", "--sha256", "", "--yes"])
+    assert r.exit_code == 2 and "--sha256 is empty" in " ".join(r.output.split())
+    assert publisher["downloads"] == []
+
+
+def test_a_retry_with_a_preset_says_how_to_get_the_first_runs_build():
+    from types import SimpleNamespace as NS
+
+    from vsphere_vm_deployment.batch import BatchDeployment
+
+    retry = NS(retry_doc={"image": "Ubuntu build 1", "image_sha256": "a" * 64}, batch_warnings=[],
+               image=NS(sha256="b" * 64, display="Ubuntu build 2", source_kind="preset"), p=NS(interactive=False))
+    with pytest.raises(ConfigError) as e:
+        BatchDeployment._check_retry_image(retry)
+    assert "with --url or --local" in e.value.hint and "a" * 64 in e.value.hint
+
+
+@pytest.mark.parametrize("index", [
+    ["products"], {"products": ["x"]}, {"products": {"a": "x"}}, {"products": None},
+    {"products": {"a": {"arch": "amd64", "release": "noble", "release_title": "24.04 LTS", "versions": {"1": []}}}},
+])
+def test_image_metadata_of_another_form_is_named(index):
+    """It ended as "a bug in vmdeploy"."""
+    with pytest.raises(ImageError, match="has a form that vmdeploy cannot read"):
+        resolve_ubuntu_simplestreams(Preset("x", "", "ubuntu-simplestreams", release="noble"), index)

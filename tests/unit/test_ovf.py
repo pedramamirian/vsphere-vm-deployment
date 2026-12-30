@@ -195,3 +195,36 @@ def test_each_size_gets_only_its_own_disks():
         [("system", 48), ("disk25GB", 25), ("disk25GB", 25)]  # a definition used twice counts twice
     assert [d.disk_id for d in info.disks_for("tiny-xlstorage")] == ["system", "disk1430GB"]
     assert [d.disk_id for d in info.disks_for(None)] == ["system", "disk25GB", "disk25GB"]  # the default size
+
+
+ENVELOPE = """<Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1" xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1">
+<DiskSection><Disk ovf:diskId="d1" ovf:capacity="{capacity}" ovf:capacityAllocationUnits="{units}"/></DiskSection>
+<DeploymentOptionSection><Configuration ovf:id="big"/></DeploymentOptionSection>
+<VirtualSystem ovf:id="x"><VirtualHardwareSection>
+<Item><ResourceType>3</ResourceType><VirtualQuantity>2</VirtualQuantity></Item>
+<Item ovf:configuration="big"><ResourceType>3</ResourceType><VirtualQuantity>{cpu}</VirtualQuantity></Item>
+</VirtualHardwareSection></VirtualSystem></Envelope>"""
+
+
+def test_a_number_that_is_not_one_is_a_bad_image_not_a_bug():
+    """int() errors ended as "Unexpected error ... probably a bug", those of a size only once it was chosen."""
+    good = {"capacity": "10", "units": "byte * 2^30", "cpu": "8"}
+    assert parse_descriptor(ENVELOPE.format(**good)).hardware("big")["cpu"] == 8
+    for bad in ({"capacity": "ten"}, {"capacity": "${size}"}, {"cpu": "four"}, {"cpu": "9" * 5000},
+                {"units": "byte * 2^99999999999"}):
+        with pytest.raises(ImageError, match="has a value that vmdeploy cannot read") as e:
+            parse_descriptor(ENVELOPE.format(**{**good, **bad}))
+        assert len(e.value.message) < 400
+
+
+def test_an_archive_that_is_damaged_or_no_package_is_a_bad_image(tmp_path, monkeypatch):
+    from vsphere_vm_deployment import ovf
+
+    whole = build_ova(tmp_path / "a.ova").read_bytes()
+    cut = tmp_path / "cut.ova"
+    cut.write_bytes(whole[:700])  # a complete header, then the end
+    with pytest.raises(ImageError):
+        OvfPackage(cut)
+    monkeypatch.setattr(ovf, "MAX_MEMBERS", 1)
+    with pytest.raises(ImageError, match="more than 1 files"):
+        OvfPackage(tmp_path / "a.ova")

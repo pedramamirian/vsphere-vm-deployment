@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -20,13 +21,23 @@ from rich.text import Text
 from . import __version__, credentials, crypto
 from .errors import ConfigError, DeploymentError, UserAborted, VmDeployError
 from .logsetup import FILE_ONLY, current_log_file, setup_logging
-from .profiles import AUTH_DESCRIPTIONS, AuthMethod, OAuthSettings, Profile, ProfileStore, profile_name_error
+from .profiles import (
+    AUTH_DESCRIPTIONS,
+    AuthMethod,
+    OAuthSettings,
+    Profile,
+    ProfileStore,
+    UnusableProfile,
+    profile_name_error,
+)
 from .ui import Prompter, console, error, warn
 from .units import local_date
 
 log = logging.getLogger(__name__)
 
+# pretty_exceptions_show_locals: a crash report never lists the variables, which may hold a password.
 app = typer.Typer(no_args_is_help=True, rich_markup_mode="rich", add_completion=False,
+                  pretty_exceptions_show_locals=False,
                   help="Deploy VMs to vCenter Server / ESXi from OVA, OVF or ISO images, entirely from the terminal.")
 profile_app = typer.Typer(no_args_is_help=True, help="Manage connection profiles (one per vCenter / ESXi host).")
 trust_app = typer.Typer(no_args_is_help=True, help="Manage trusted TLS certificates.")
@@ -44,10 +55,11 @@ app.add_typer(keyprovider_app, name="keyprovider")
 _state = {"verbose": 0, "json": False, "profile": None}
 
 ProfileOpt = Annotated[str | None, typer.Option("--profile", "-p", help="Connection profile to use.")]
-YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Non-interactive: take answers from the manifest/flags, "
-                                                          "fail if anything is missing.")]
+YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Non-interactive: confirm in advance, take answers "
+                                                          "from the manifest/flags, fail if anything is missing.")]
 FingerprintOpt = Annotated[list[str] | None, typer.Option(
-    "--trust-fingerprint", help="Accept a certificate with this SHA-256 fingerprint (verify it out-of-band first).")]
+    "--trust-fingerprint", help="Sign in only if the server presents a certificate with this SHA-256 fingerprint, and "
+                                "accept that one for this run (verify it out-of-band first).")]
 
 
 def _version_cb(value: bool) -> None:
@@ -81,6 +93,15 @@ def _resolve_profile(name: str | None, prompter: Prompter, manifest_profile: str
     name = name or _state["profile"] or manifest_profile or store.default_name()
     if name:
         return store.get(name)
+    if servers := store.servers():  # e.g. the default one was removed: never pick a server for the user
+        if not prompter.interactive:
+            raise ConfigError("There is no default connection profile, and none was named.",
+                              hint=f"Name one with --profile (there are: {', '.join(servers)}), or choose a default "
+                                   "with `vmdeploy profile default NAME`.")
+        console.print("There is no default connection profile. `vmdeploy profile default NAME` sets one.")
+        return store.get(prompter.select("Which profile (server) should be used now?",
+                                         [(f"{n}  ({server})", n) for n, server in servers.items()],
+                                         field_name="--profile", auto_single=False))
     if not prompter.interactive:
         raise ConfigError("No connection profile configured.",
                           hint="Create one with `vmdeploy profile add` or pass --profile.")
@@ -177,6 +198,8 @@ def _profile_wizard(p: Prompter, store: ProfileStore, **given) -> Profile:
                 _warn_secret_left(old)
         store.save(profile, make_default=given.get("make_default", False))
         p.record("Profile saved", f"{profile.name} -> {profile.endpoint} ({auth.value})")
+        if store.default_name() is None:
+            _say_no_default(store)
     return profile
 
 
@@ -202,7 +225,7 @@ def _run(fn):
         error(e.message, e.hint)
         lf = current_log_file()
         if lf:
-            console.print(f"[dim]Log: {lf}[/]")
+            console.print(f"[dim]Log: {esc(str(lf))}[/]")
         raise typer.Exit(e.exit_code) from None
     except KeyboardInterrupt:
         log.warning("Cancelled with Ctrl-C", extra=FILE_ONLY)
@@ -227,8 +250,14 @@ def _run(fn):
             error(f"Unexpected error: {e}", bug)
         lf = current_log_file()
         if lf:
-            console.print(f"[dim]Log: {lf}[/]")
+            console.print(f"[dim]Log: {esc(str(lf))}[/]")
         raise typer.Exit(1) from None
+
+
+def _needs_yes(yes: bool, action: str) -> None:
+    """For a command that changes something: without a terminal to confirm it in, it needs `--yes`. Checked before
+    signing in; every confirmation checks it again (Prompter.confirm)."""
+    Prompter(interactive=not yes).require_consent(action)
 
 
 def _connect(profile_name: str | None, yes: bool, fingerprints: list[str] | None):
@@ -257,7 +286,8 @@ def deploy(
     sha256: Annotated[str | None, typer.Option("--sha256", help="Expected SHA-256 of the image.")] = None,
     profile: ProfileOpt = None,
     yes: YesOpt = False,
-    replace: Annotated[bool, typer.Option("--replace", help="Delete and re-create a VM with the same name.")] = False,
+    replace: Annotated[bool, typer.Option("--replace", help="Delete and re-create the VM with the same name in the "
+                                                            "target folder.")] = False,
     trust_fingerprint: FingerprintOpt = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print a JSON summary on stdout when done.")] = False,
     batch: Annotated[bool, typer.Option("--batch", help="Deploy the same image to several hosts and datastores "
@@ -285,14 +315,15 @@ def deploy(
 
     A batch exits with 0 when every VM deployed, 4 when some did and some did not, and 1 when none did."""
     from .deploy import Deployment, DeployOptions
-    from .manifest import load_manifest
+    from .manifest import read_manifest
     from .transfer import check_sha256
 
     def body():
         # A retry needs nothing but its results file: the manifest, image, profile and batch options that run used
         # are taken from it unless given again here (its answers are reused inside the batch).
         retry_file = _results_files([retry_failed])[0] if retry_failed else None
-        first = _retry_settings(retry_file) if retry_file else {}
+        first = _retry_settings(retry_file, manifest is not None, bool(
+            local or local_pick or url or preset or datastore_iso or datastore_file)) if retry_file else {}
         man = manifest or first.get("manifest")
         if first.get("manifest_gone") and not manifest:
             # its answers only hold what that run asked: what the manifest set is asked again (or missing, --yes)
@@ -312,7 +343,13 @@ def deploy(
             raise ConfigError(f"Use only one image source; given: {', '.join(f for f, _, _ in sources)}.",
                               hint="Choose one of --local, --pick-local, --url, --preset, --datastore-iso, "
                                    "--datastore-file.")
-        m = load_manifest(man)
+        m, man_sha = read_manifest(man)
+        if man and not manifest and yes and man_sha != (first.get("manifest_sha256") or "").lower():
+            # Confirmed then was what the file said then. Without --yes, the review says it and asks.
+            was = "was changed since" if first.get("manifest_sha256") else "may have been changed since (it recorded no "\
+                                                                           "SHA-256 of it)"
+            raise ConfigError(f"That run's manifest {man} {was}. Nothing was changed.",
+                              hint=f"To retry with the manifest as it is now, give it: -f {man}")
         kind, value = (sources[0][1], sources[0][2]) if sources else (None, None)
         if kind is None and first.get("source"):
             src = first["source"]
@@ -335,6 +372,7 @@ def deploy(
             raise ConfigError(f"{used} only work(s) for a batch.",
                               hint="Add --batch (or a `batch:` section in the manifest).")
         p = Prompter(interactive=not yes)
+        p.require_consent("Deploying a batch" if is_batch else "Deploying a VM")
         prof = _resolve_profile(profile or _state["profile"] or first.get("profile"), p, m.profile)
         opts = DeployOptions(profile=prof, manifest=m, image_kind=kind, image_value=value or None, sha256=sha,
                              interactive=not yes, replace=replace, trust_fingerprints=trust_fingerprint or [])
@@ -348,7 +386,7 @@ def deploy(
             parallel=parallel or o.get("parallel"), parallel_uploads=parallel_uploads or o.get("parallel_uploads"),
             per_host=per_host or o.get("per_host"), stop_on_failure=stop_on_failure or bool(o.get("stop_on_failure")),
             keep_failed=keep_failed or bool(o.get("keep_failed")), retry_file=retry_file,
-            manifest_path=str(Path(man).resolve()) if man else None)).run()
+            manifest_path=str(Path(man).resolve()) if man else None, manifest_sha256=man_sha)).run()
         if json_out:
             sys.stdout.write(json.dumps(doc, indent=2) + "\n")
         return doc["exit_code"]
@@ -358,35 +396,39 @@ def deploy(
         raise typer.Exit(code)
 
 
-def _retry_settings(path: Path) -> dict:
+def _retry_settings(path: Path, manifest_given: bool = False, image_given: bool = False) -> dict:
     """What a batch's results file says about how it was run: its manifest (`manifest_gone` when it is not there
-    any more), image source, profile and batch options. Says what it takes; {} for a file without them (the batch
-    reads it again and reports a file it cannot read)."""
-    try:
-        doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(doc, dict):
-        return {}
-    out: dict = {}
+    any more) and the SHA-256 it had, image source, profile and batch options. Says what it takes. A file that is not a
+    valid results file is refused here, before anything it names is opened. What is `given` again is not taken."""
+    from .results import other_computer, read
+
+    doc = read(path)
+    out: dict = {"manifest_sha256": doc.get("manifest_sha256")}
     taken: list[str] = []
-    man = doc.get("manifest")
-    if isinstance(man, str) and man:
-        if Path(man).is_file():
+    man = None if manifest_given else doc.get("manifest")
+    source = {} if image_given else doc.get("source") or {}
+    local = source.get("value") if source.get("kind") == "local" else None
+    for what, named, flag in (("manifest", man, "-f"), ("image", local, "--local")):
+        if named and (where := other_computer(named, path)):
+            raise ConfigError(f"{Path(path).name} names a{'n' if what == 'image' else ''} {what} on another computer "
+                              f"({where}). It was not opened: that would sign this computer in there.",
+                              hint=f"If it is right, give it again: {flag} {named}")
+    if man:
+        if Path(man).is_absolute() and Path(man).is_file():
             out["manifest"] = Path(man)
             taken.append(f"manifest {man}")
         else:
             out["manifest_gone"] = man  # said (or refused with --yes) by deploy
-    src = doc.get("source")
-    if isinstance(src, dict) and src.get("kind"):
+    src = source
+    if src:
         out["source"] = src
         if not src.get("redacted"):  # a URL with a password or token: given again with --url
             taken.append(f"image --{'datastore-file' if src['kind'] == 'datastore' else src['kind']} "
                          f"{src.get('value')}")
-    if isinstance(doc.get("profile"), str):
+    if doc.get("profile"):
         out["profile"] = doc["profile"]
         taken.append(f"profile {doc['profile']}")
-    if isinstance(doc.get("options"), dict):
+    if doc.get("options"):
         out["options"] = doc["options"]
     if taken:
         console.print(Text("As that run: " + "; ".join(taken) + " (give them again here to change them).",
@@ -427,7 +469,7 @@ def _print_result(result: dict, json_out: bool) -> None:
                       f"{esc(result['ip'])}[/]")
     lf = current_log_file()
     if lf:
-        console.print(f"[dim]Log: {lf}[/]")
+        console.print(f"[dim]Log: {esc(str(lf))}[/]")
     if json_out:
         sys.stdout.write(json.dumps(result, indent=2) + "\n")
 
@@ -474,11 +516,13 @@ def profile_remove(name: str) -> None:
         store = ProfileStore()
         try:
             profile = store.get(name)  # "No profile named ..." with the list of profiles
-        except ValidationError:  # hand-edited, or written by another version: removed all the same
+        except UnusableProfile:  # hand-edited, or written by another version: removed all the same
             profile = None
         ok = credentials.delete_secrets(profile)[1] if profile is not None else True
-        store.remove(name)
-        console.print(f"Removed profile '{name}'.")
+        was_default = store.remove(name)
+        console.print(f"Removed profile '{esc(name)}'.")
+        if was_default:
+            _say_no_default(store)
         if profile is None:
             warn(f"The profile could not be read, so a password or client secret saved for it was not looked up. "
                  f"If one was saved, delete it in the OS keychain: service '{credentials.SERVICE}', an entry "
@@ -486,6 +530,14 @@ def profile_remove(name: str) -> None:
         elif not ok:
             _warn_secret_left(profile)
     _run(body)
+
+
+def _say_no_default(store: ProfileStore) -> None:
+    """The default profile was removed: another one is never made the default without being asked for, because every
+    command without --profile would then go to another server."""
+    if left := store.servers():
+        warn(f"There is no default profile now. Choose one with `vmdeploy profile default NAME` ({', '.join(left)}), or "
+             "name one with --profile in each command.")
 
 
 def _warn_secret_left(profile: Profile) -> None:
@@ -500,7 +552,7 @@ def _warn_secret_left(profile: Profile) -> None:
 @profile_app.command("default")
 def profile_default(name: str) -> None:
     """Set the default profile."""
-    _run(lambda: (ProfileStore().set_default(name), console.print(f"Default profile: {name}")))
+    _run(lambda: (ProfileStore().set_default(name), console.print(f"Default profile: {esc(name)}")))
 
 
 @app.command("forget-secret")
@@ -522,45 +574,66 @@ def forget_secret(name: Annotated[str, typer.Argument(help="Profile name")]) -> 
 # ------------------------------------------------------------------------------------------------ trust
 @trust_app.command("list")
 def trust_list() -> None:
-    """Show pinned certificates and trusted vCenter root CAs."""
-    from .trust import CertInfo, TrustStore, shown
+    """Show remembered certificates and trusted vCenter root CAs, and what each root CA counts for."""
+    from .trust import CertInfo, TrustStore, has_port, shown
 
-    data = TrustStore().entries()
-    t = Table("Endpoint", "Subject", "SHA-256", "Expires", title="Pinned certificates")
-    for ep, e in data["pins"].items():
-        t.add_row(esc(ep), shown(e["subject"]), CertInfo.pretty(e["sha256"])[:47] + "...", e["not_after"][:10])
-    console.print(t)
-    t2 = Table("Source", "Certificates", "Added", title="Trusted vCenter root CAs")
-    for src, e in data["cas"].items():
-        t2.add_row(src, str(len(e["pems"])), local_date(e["added"]))
-    console.print(t2)
+    def body():
+        data = TrustStore().entries()
+        t = Table("Endpoint", "Subject", "SHA-256", "Expires", title="Pinned certificates")
+        for ep, e in data["pins"].items():
+            t.add_row(esc(ep), shown(e.get("subject") or "?"), CertInfo.pretty(e["sha256"])[:47] + "...",
+                      esc(str(e.get("not_after") or "?")[:10]))
+        console.print(t)
+        t2 = Table("vCenter", "Certificates", "Added", "Counts for", title="Trusted vCenter root CAs")
+        for src, e in data["cas"].items():
+            t2.add_row(esc(src), str(len(e["pems"])), local_date(str(e.get("added") or "")),
+                       "this vCenter and the ESXi hosts it manages" if has_port(src) else
+                       "[yellow]nothing: it does not say which vCenter. Remove it, then `trust add --vcenter-ca`[/]")
+        console.print(t2)
+    _run(body)
 
 
 @trust_app.command("add")
 def trust_add(host: str, port: Annotated[int, typer.Option(help="HTTPS port.")] = 443,
-              vcenter_ca: Annotated[bool, typer.Option("--vcenter-ca", help="Also trust vCenter's root CA bundle "
-                                                       "(from /certs/download.zip); covers its ESXi hosts.")] = False) -> None:
-    """Optional: check and trust a certificate ahead of time. Normally you are asked during the first run."""
+              vcenter_ca: Annotated[bool, typer.Option("--vcenter-ca", help="Trust vCenter's root CA bundle (from "
+                                                       "/certs/download.zip) for this vCenter, also after a certificate "
+                                                       "renewal, and the ESXi hosts it manages.")] = False,
+              trust_fingerprint: Annotated[list[str] | None, typer.Option(
+                  "--trust-fingerprint", help="Remember exactly the certificate with this SHA-256 fingerprint, without "
+                                              "asking (verify it out-of-band first). Replaces the one remembered so "
+                                              "far. With --vcenter-ca: required for the download, not remembered.",
+              )] = None) -> None:
+    """Optional: check and trust a certificate ahead of time, or replace a remembered one after a renewal. Normally you are
+    asked during the first run."""
     from .trust import TrustManager, shown
 
     def body():
-        tm = TrustManager(prompter=Prompter(True))
+        tm = TrustManager(prompter=Prompter(True), assume_fingerprints=trust_fingerprint or [])
+        server = esc(f"{host}:{port}")  # an IPv6 address may be given in [brackets]
         if vcenter_ca:
             n = tm.trust_vcenter_ca(host, port)
-            console.print(f"Trusted {n} root CA certificate(s) from {host}:{port}.")
+            console.print(f"Trusted {n} root CA certificate(s) from {server}, for this vCenter and the ESXi hosts it "
+                          "manages.")
+            if tm.store.pin(f"{host}:{port}"):
+                console.print("[yellow]This server's certificate is remembered too, and it must keep presenting that "
+                              "one: after a renewal, connections stop until you replace it. To rely on the CA alone, run "
+                              f"`vmdeploy trust remove {server}` (it forgets both), then this command again.[/]",
+                              soft_wrap=True)
         else:
-            d = tm.decision(host, port)
-            console.print(f"{host}:{port}: {'trusted by your system' if d.mode == 'validated' else 'pinned'} "
-                          f"({shown(d.cert.subject)})")
+            d = tm.enroll(host, port)
+            console.print(f"{server}: {esc(d.describe())} ({shown(d.cert.subject)})")
     _run(body)
 
 
 @trust_app.command("remove")
-def trust_remove(endpoint: Annotated[str, typer.Argument(help="host:port, or the source of a trusted CA")]) -> None:
-    """Forget a pinned certificate or trusted CA."""
+def trust_remove(endpoint: Annotated[str, typer.Argument(help="host:port, as `trust list` shows it")]) -> None:
+    """Forget the remembered certificate and the root CA saved for a server."""
     from .trust import TrustStore
 
-    console.print("Removed." if TrustStore().remove(endpoint) else "Nothing matched.")
+    def body():
+        gone = TrustStore().remove(endpoint)
+        console.print(f"Removed: {' and '.join(gone)}." if gone else "Nothing matched.")
+    _run(body)
 
 
 # ------------------------------------------------------------------------------------------------ inventory / doctor
@@ -607,8 +680,11 @@ def _check_folder_admin(conn, vm_folder) -> None:
     from . import privileges
 
     missing = privileges.check(conn, {"access_admin_folder": vm_folder,
-                                      "access_admin_label": conn.content.rootFolder}) or {}
-    ids = [i for group in missing.values() for i in group]
+                                      "access_admin_label": conn.content.rootFolder})
+    if missing is None and not privileges.none_exposed(conn):
+        warn("Whether this account may create and label folders could not be read; if not, vCenter refuses it, and "
+             "setup takes the access away again.")
+    ids = [i for group in (missing or {}).values() for i in group]
     if ids:
         raise ConfigError(f"The signed-in account cannot create and label folders (missing: {', '.join(ids)}).",
                           hint="Choose an existing folder with --folder instead, or sign in as an administrator.")
@@ -630,12 +706,12 @@ def _ask_image_datastores(p: Prompter, conn, dc, ds_names: list[str], given: lis
     with console.status("Looking for ISO and OVA files on all datastores..."):
         holding = sorted({i.datastore for i in isolib.find_images(dc) if i.datastore not in ds_names})
     if holding:
-        console.print("ISO/OVA files found on: " + ", ".join(dc.datastores[n].host_label(total).split("  (")[0]
-                                                            for n in holding))
+        console.print("ISO/OVA files found on: " + esc(", ".join(
+            dc.datastores[n].host_label(total).split("  (")[0] for n in holding)))
     else:
         console.print("[dim]No ISO/OVA files found on the other datastores right now.[/]")
     console.print("[dim]Already included as deploy datastore(s): "
-                  f"{', '.join(dc.datastores[n].display_name for n in ds_names)}.[/]")
+                  f"{esc(', '.join(dc.datastores[n].display_name for n in ds_names))}.[/]")
     every = [d.name for d in others]
     choice = None
     names = list(given or [])
@@ -730,8 +806,8 @@ def access_setup(
                                                     "datacenter's top VM folder).")] = None,
     new_folder: Annotated[str | None, typer.Option("--new-folder", help="vCenter: create this VM folder for the "
                                                    "account (recommended), e.g. vmdeploy-ops or Lab/vmdeploy-ops "
-                                                   "inside an existing folder; `access remove` deletes it when "
-                                                   "empty.")]
+                                                   "inside an existing folder. It stays when the access is "
+                                                   "removed.")]
     = None,
     compute: Annotated[list[str] | None, typer.Option(help="vCenter: cluster or standalone host to deploy to "
                                                             "(repeat for several: a batch deploys to many).")] = None,
@@ -755,14 +831,18 @@ def access_setup(
     from .logsetup import register_secret
 
     def body():
+        _needs_yes(yes, "Creating a deploy account")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             console.print(
                 "[bold]Least-privilege deploy account[/]\n"
                 "You are signed in as an administrator. vmdeploy will prepare an account that can only deploy VMs "
                 "where you allow it, so day-to-day deployments never use administrator credentials. You will see "
-                "the full plan before anything is created; `vmdeploy access remove` deletes it all again.")
+                "the full plan before anything is created; `vmdeploy access remove` takes the access away again.")
             _check_admin(conn)
+            # before any question: a role of this name that setup did not create is never changed
+            access.refuse_other_roles(conn, access.validate_role_name(role_name),
+                                      [role_name] + ([role_name + access.READ_SUFFIX] if conn.is_vcenter else []))
             if conn.is_vcenter:
                 inv = discover(conn)
                 with p.section("Who and where"):
@@ -892,9 +972,10 @@ def access_setup(
                          "too.")
                 register_secret(plan.password)
                 if access.local_user_exists(conn, plan.principal):
-                    raise ConfigError(f"A local user '{plan.principal}' already exists on this host.",
-                                      hint="Choose another name with --user, or remove the existing access with "
-                                           "`vmdeploy access remove`.")
+                    raise ConfigError(f"A local user '{plan.principal}' already exists on this host. Nothing was changed.",
+                                      hint="Choose another name with --user. If the user is left from an earlier setup, take its "
+                                           "access away with `vmdeploy access remove`; then, if nobody uses it, "
+                                           f"{access.BY_HAND['user']}.")
 
             # Every question is asked before the plan, so nothing is asked after vCenter/ESXi has been changed.
             store = ProfileStore()
@@ -924,6 +1005,7 @@ def access_setup(
                     "Save the generated password in the OS keychain? (No = it is shown once at the end)",
                     default=False, assume=False))
 
+            access.refuse_other_roles(conn, role_name, sorted({g.role for g in plan.grants}), plan)
             clash = access.conflicts(conn, plan)
             if clash:
                 raise ConfigError(f"{plan.principal} already has permissions that setup would overwrite:\n  "
@@ -946,17 +1028,20 @@ def access_setup(
             with p.section("Plan: nothing has been changed yet"):
                 who = (f"{plan.principal} (new local user, password generated)" if plan.create_local_user
                        else plan.principal)
-                console.print(f"Account: [bold]{who}[/]")
-                console.print(f"Role [bold]{plan.role_name}[/]: {len(plan.privileges)} deploy privileges "
+                console.print(f"Account: [bold]{esc(who)}[/]")
+                console.print(f"Role [bold]{esc(plan.role_name)}[/]: {len(plan.privileges)} deploy privileges "
                               "(docs/least-privilege.md lists them)")
+                if reused := access.existing_roles(conn, plan):
+                    console.print(f"Already there from an earlier setup, and left as they are: {esc(', '.join(reused))}.")
                 t = Table("Granted on", "Role", "Also applies to objects inside")
                 for g in plan.grants:
-                    t.add_row(esc(g.label), g.role, "yes" if g.propagate else "no")
+                    t.add_row(esc(g.label), esc(g.role), "yes" if g.propagate else "no")
                 console.print(t)
                 if plan.new_folder:
-                    console.print(f"New VM folder: [bold]{folder_path}[/], labelled in the vSphere Client "
+                    console.print(f"New VM folder: [bold]{esc(folder_path)}[/], labelled in the vSphere Client "
                                   f"(Custom Attributes: {access.FOLDER_MARKER_FIELD} = \"Created by vmdeploy access "
-                                  "setup\"). `vmdeploy access remove` deletes it again once it is empty.")
+                                  "setup\"). `vmdeploy access remove` takes the access away and leaves the folder: whether it "
+                                  "is really empty, only an account that sees everything can tell.")
                 if any(g.role == plan.browse_role_name for g in plan.grants):
                     console.print("Datastores marked 'see image files': the account can list and read the files there "
                                   "(Browse datastore), so every ISO/OVA in vCenter shows up when it deploys. It cannot "
@@ -966,49 +1051,61 @@ def access_setup(
                                   "datastores (fast, host to host). 'Low level file operations', which copying needs, "
                                   "also lets it rename or delete files on those datastores.")
                 if conn.is_vcenter:
-                    console.print(f"Deploy rights apply only to VMs in [bold]{folder_path}[/] and its subfolders; the "
+                    console.print(f"Deploy rights apply only to VMs in [bold]{esc(folder_path)}[/] and its subfolders; the "
                                   "account can look at, but not change, everything else. You can rename or move the "
                                   "folder later: the rights move with it.")
-                console.print(f"Local profile: [bold]{name}[/]" + (" (password in the OS keychain)" if keep else "")
+                console.print(f"Local profile: [bold]{esc(name)}[/]" + (" (password in the OS keychain)" if keep else "")
                               if name else "Local profile: none")
                 if not p.confirm("Create this access?", default=False, assume=True):
                     raise UserAborted("Cancelled. Nothing was changed.")
             access.apply(conn, plan)
-            p.record("Access created for", plan.principal)
-            access.record_setup(conn.profile.endpoint, plan.principal, created_local_user=plan.create_local_user)
-            dropped = access.missing_from_role(conn, plan.role_name)
-            if dropped:
-                warn(f"The server stored role {plan.role_name} without: {', '.join(dropped)}. Deployments that need "
-                     "these will fail; please report this with the log file.")
-
-            login = _upn(plan.principal) if conn.is_vcenter else plan.principal
-            if not name:
-                if plan.password:
-                    console.print(f"[bold]Password for {plan.principal}:[/] {plan.password}\n"
-                                  "[yellow]Shown once. It is not saved anywhere.[/]")
-                return
+            told = plan.password is None
             try:
-                deploy_profile = Profile(name=name, host=conn.profile.host, port=conn.profile.port,
-                                         auth=AuthMethod.PASSWORD, username=login, remember_secret=keep)
-                if keep and not credentials.set_secret(deploy_profile, plan.password):  # bound to this profile
-                    keep = False  # not saved: the password is shown once below instead
-                    deploy_profile = deploy_profile.model_copy(update={"remember_secret": False})
-                store.save(deploy_profile)
-            except Exception as e:  # noqa: BLE001 - vSphere was already changed; say so and how to finish
-                if plan.password:
-                    console.print(f"[bold]Password for {plan.principal}:[/] {plan.password}  [yellow](shown once)[/]")
-                raise VmDeployError(
-                    f"The access was created, but the local profile '{name}' could not be saved: {e}",
-                    hint=f"Create it yourself: vmdeploy profile add --name <name> --host {conn.profile.host} "
-                         f"--port {conn.profile.port} --auth password --username {login} --no-remember") from e
-            p.record("Profile saved", f"{name} (keychain: {'yes' if keep else 'no'})")
-            if plan.password and not keep:
-                console.print(f"[bold]Password for {plan.principal}:[/] {plan.password}\n"
-                              "[yellow]Shown once. It is not saved anywhere; you will be asked for it when you deploy."
-                              "[/]")
-            console.print(f"Deploy with this account: [bold]vmdeploy deploy -p {name}[/]   "
-                          f"Remove it again: [bold]vmdeploy access remove -p {conn.profile.name}[/]")
+                _finish_access_setup(conn, plan, p, store, name, keep)
+                told = True
+            finally:  # the new user exists: also after an error or Ctrl+C, its password is not lost
+                if not told:
+                    _show_new_password(plan)
     _run(body)
+
+
+def _show_new_password(plan, more: str = "") -> None:
+    console.print(f"[bold]Password for {esc(plan.principal)}:[/] {esc(plan.password)}\n"
+                  f"[yellow]Shown once. It is not saved anywhere{more}.[/]")
+
+
+def _finish_access_setup(conn, plan, p: Prompter, store: ProfileStore, name: str, keep: bool) -> None:
+    """After the access was created: check its role, save the local profile, and show or save the new user's password."""
+    from . import access
+
+    p.record("Access created for", plan.principal)
+    dropped = access.missing_from_role(conn, plan.role_name)
+    if dropped:
+        warn(f"The server stored role {plan.role_name} without: {', '.join(dropped)}. Deployments that need these will "
+             "fail; please report this with the log file.")
+
+    login = _upn(plan.principal) if conn.is_vcenter else plan.principal
+    if not name:
+        if plan.password:
+            _show_new_password(plan)
+        return
+    try:
+        deploy_profile = Profile(name=name, host=conn.profile.host, port=conn.profile.port,
+                                 auth=AuthMethod.PASSWORD, username=login, remember_secret=keep)
+        if keep and not credentials.set_secret(deploy_profile, plan.password):  # bound to this profile
+            keep = False  # not saved: the password is shown once below instead
+            deploy_profile = deploy_profile.model_copy(update={"remember_secret": False})
+        store.save(deploy_profile)
+    except Exception as e:  # noqa: BLE001 - vSphere was already changed; say so and how to finish
+        raise VmDeployError(
+            f"The access was created, but the local profile '{name}' could not be saved: {e}",
+            hint=f"Create it yourself: vmdeploy profile add --name <name> --host {conn.profile.host} "
+                 f"--port {conn.profile.port} --auth password --username {login} --no-remember") from e
+    p.record("Profile saved", f"{name} (keychain: {'yes' if keep else 'no'})")
+    if plan.password and not keep:
+        _show_new_password(plan, "; you will be asked for it when you deploy")
+    console.print(f"Deploy with this account: [bold]vmdeploy deploy -p {esc(name)}[/]   "
+                  f"Remove it again: [bold]vmdeploy access remove -p {esc(conn.profile.name)}[/]")
 
 
 @access_app.command("audit")
@@ -1025,18 +1122,19 @@ def access_audit(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
                 sections = audit.run(conn)
             for s in sections:
                 if s.clean:
-                    console.print(f"[green]  ✔ {s.title}: nothing found[/]")
+                    console.print(f"[green]  ✔ {esc(s.title)}: nothing found[/]")
                     continue
-                console.print(f"[bold cyan]  ℹ {s.title}[/]" if s.reminder else f"[bold yellow]  ! {s.title}[/]")
+                console.print(f"[bold cyan]  ℹ {esc(s.title)}[/]" if s.reminder else
+                              f"[bold yellow]  ! {esc(s.title)}[/]")
                 if s.rows:
                     t = Table(*s.columns)
                     for row in s.rows:
                         t.add_row(*(esc(str(c)) for c in row))  # "[datastore] path" is not a style tag
                     console.print(t)
                     if s.advice:
-                        console.print(f"    [dim]{s.advice}[/]")
+                        console.print(f"    [dim]{esc(s.advice)}[/]")
                 if s.note:
-                    console.print(f"    [yellow]{s.note}[/]")
+                    console.print(f"    [yellow]{esc(s.note)}[/]")
             found = [s.title for s in sections if s.rows and not s.reminder]
             unchecked = [s.title for s in sections if s.note]
             reminders = [s for s in sections if s.reminder and s.rows]
@@ -1044,12 +1142,12 @@ def access_audit(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
                 console.print("[bold green]Nothing created by vmdeploy is left, and no orphaned VM files were found.[/]")
             else:
                 if found:
-                    console.print(f"[bold]Found something in: {', '.join(found)}.[/]")
+                    console.print(f"[bold]Found something in: {esc(', '.join(found))}.[/]")
                 if unchecked:
-                    console.print(f"[yellow]Not checked (see above): {', '.join(unchecked)}.[/]")
+                    console.print(f"[yellow]Not checked (see above): {esc(', '.join(unchecked))}.[/]")
             if reminders:
                 console.print("[cyan]Reminder: check the account(s) listed under "
-                              f"'{reminders[0].title}' and delete any that are no longer needed.[/]")
+                              f"'{esc(reminders[0].title)}' and delete any that are no longer needed.[/]")
     _run(body)
 
 
@@ -1119,7 +1217,8 @@ def keyprovider_add(
     tpm_required: Annotated[bool, typer.Option("--tpm-required", help="Use it only on hosts with a physical TPM 2.0 "
                                                "(leave off unless every host has one).")] = False,
     default: Annotated[bool | None, typer.Option("--default/--no-default", help="Make it vCenter's default key "
-                                                 "provider (default: yes when there is no default yet).")] = None,
+                                                 "provider once its backup is saved (default: yes when there is no "
+                                                 "default yet).")] = None,
     backup: Annotated[bool, typer.Option("--backup/--no-backup", help="Back it up right away (vCenter only uses it "
                                          "after a backup).")] = True,
     out: OutOpt = None,
@@ -1128,10 +1227,12 @@ def keyprovider_add(
     yes: YesOpt = False,
     trust_fingerprint: FingerprintOpt = None,
 ) -> None:
-    """Add a Native Key Provider (free, built into vCenter) for virtual TPMs, make it the default and back it up."""
+    """Add a Native Key Provider (free, built into vCenter) for virtual TPMs, back it up and make it the default."""
     from . import keyprovider as kp
 
     def body():
+        kp.refuse_unsaved_default(default, backup)
+        _needs_yes(yes, "Adding a key provider")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             kp.require_manageable(conn)
@@ -1155,6 +1256,7 @@ def keyprovider_backup(
     from . import keyprovider as kp
 
     def body():
+        _needs_yes(yes, "Backing up a key provider (vCenter uses it from then on)")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             kp.require_manageable(conn)
@@ -1184,6 +1286,7 @@ def keyprovider_default(
     from . import keyprovider as kp
 
     def body():
+        _needs_yes(yes, "Changing the default key provider")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             kp.require_manageable(conn)
@@ -1198,7 +1301,9 @@ def keyprovider_default(
                                         field_name="--provider")
             chosen = next(k for k in provs if k.name == name)
             if chosen.native and chosen.backed_up is False:
-                warn(f"{name} is not backed up yet: vCenter does not use it until `vmdeploy keyprovider backup`.")
+                raise ConfigError(f"{name} is not backed up yet, so vCenter does not use it, and it was not made the default.",
+                                  hint=f"Run `vmdeploy keyprovider backup --provider {name}` first. If you just did, wait a "
+                                       "minute until vCenter shows it as backed up.")
             if not p.confirm(f"Make {name} vCenter's default key provider?", default=True, assume=True):
                 raise UserAborted("Nothing was changed.")
             kp.set_default(conn, name)
@@ -1209,15 +1314,18 @@ def keyprovider_default(
 @keyprovider_app.command("remove")
 def keyprovider_remove(
     provider: Annotated[str | None, typer.Option("--provider", help="Key provider to remove.")] = None,
+    accept_other_use: Annotated[bool, typer.Option("--accept-other-use", help="Remove it although an ESXi host or a cluster "
+                                                   "uses it or may use it (never although a VM does).")] = False,
     profile: ProfileOpt = None,
     yes: YesOpt = False,
     trust_fingerprint: FingerprintOpt = None,
 ) -> None:
     """Remove a key provider. Refused while any VM still uses it (those VMs could not start again), or while a
-    VM's configuration cannot be read (it might use it)."""
+    VM's configuration cannot be read (it might use it). vCenter itself does not refuse that."""
     from . import keyprovider as kp
 
     def body():
+        _needs_yes(yes, "Removing a key provider")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             kp.require_manageable(conn)
@@ -1229,70 +1337,58 @@ def keyprovider_remove(
             if provider and provider not in names:
                 raise ConfigError(f"No key provider named '{provider}'.", hint=f"Found: {', '.join(names)}.")
             name = provider or p.select("Key provider to remove:", [(n, n) for n in names], field_name="--provider")
-            with console.status("Looking for VMs that use it..."):
-                users, unchecked = kp.vms_using(conn, name)
-            if users:
-                raise ConfigError(f"{len(users)} VM(s) use keys from '{name}': {', '.join(users[:10])}"
-                                  f"{' ...' if len(users) > 10 else ''}. Nothing was removed.",
-                                  hint="Removing it would leave those VMs unable to start. Delete them, or remove "
-                                       "their virtual TPM / encryption first.")
-            if unchecked:
-                raise ConfigError(f"{len(unchecked)} VM(s) could not be checked: {', '.join(unchecked[:10])}"
-                                  f"{' ...' if len(unchecked) > 10 else ''}. Nothing was removed.",
-                                  hint=f"vCenter cannot read their configuration (e.g. their storage is unavailable), "
-                                       f"so they may use keys from '{name}'. Make them accessible again, or remove "
-                                       "them from the inventory, then run this again.")
-            with p.section("Plan: nothing has been changed yet"):
-                console.print(f"  Remove key provider [bold]{esc(name)}[/] (no VM uses it). Its keys are gone from "
-                              "vCenter afterwards; a backup file (.p12) can restore it.")
-                typed = p.text(f"Type the name ({name}) to confirm:", field_name="--provider",
-                               # --yes with --provider: the name was given explicitly; interactively it is typed
-                               default=name if (provider and not p.interactive) else None,
-                               assume_default=bool(provider))
-                if typed != name:
-                    raise UserAborted("The name did not match. Nothing was removed.")
-            user, pwd = conn.rest_credentials
-            with console.status(f"Removing {name}..."), kp.RestSession(conn.decision, user, pwd) as sid:
-                kp.delete(conn.decision, sid, name)
-            console.print(f"[green]Removed the key provider {esc(name)}.[/]")
-            if not any(k.default for k in kp.providers(conn)):
-                console.print("[yellow]vCenter has no default key provider now; new virtual TPMs cannot get a key "
-                              "until you add one (`vmdeploy keyprovider add`).[/]")
+            kp.remove_flow(conn, p, next(k for k in provs if k.name == name), given=bool(provider),
+                           accept_other_use=accept_other_use)
     _run(body)
-
-
-def _folder_plan_row(name: str, items: int, may_empty: bool) -> str:
-    """`access remove`'s plan line (Rich markup, the name escaped) for a folder setup created. A folder is deleted
-    only when empty, which deleting the account's VMs (--delete-vms, or that choice when asked) can make it."""
-    if items == 0:
-        return f"{esc(name)} (created by setup)"
-    if may_empty:
-        return f"{esc(name)} (created by setup): deleted after its VMs, if they are deleted; otherwise KEPT " \
-               f"(it holds {items} item(s) now)"
-    return f"{esc(name)} (created by setup) is KEPT: it still holds {items} item(s)"
 
 
 @access_app.command("remove")
 def access_remove(
     profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint: FingerprintOpt = None,
     role_name: Annotated[str, typer.Option(help="Name of the role setup created.")] = "vmdeploy-deployer",
-    delete_user: Annotated[list[str] | None, typer.Option(
-        help="ESXi: also delete this local user when vmdeploy cannot confirm it created it (repeatable).")] = None,
-    delete_vms: Annotated[bool, typer.Option("--delete-vms", help="Also delete the VMs in the account's folder "
-                                             "(only VMs deployed by vmdeploy). Default: keep them.")] = False,
+    delete_user: Annotated[list[str] | None, typer.Option(hidden=True)] = None,
+    delete_vms: Annotated[bool, typer.Option("--delete-vms", help="Also delete the VMs that this account deployed into its "
+                                             "folder, together with its access. Default: keep them.")] = False,
     delete_iso: Annotated[bool | None, typer.Option(
         "--delete-iso/--keep-iso", help="With deleted VMs: also delete the ISO copies they used if nothing else uses "
                                         "them. Default: ask (keep with --yes).")] = None,
 ) -> None:
-    """Delete everything `access setup` created: permissions, roles, ESXi user, local profile and saved password."""
+    """Take away the access that `access setup` gave: permissions, roles, local profile and saved password.
+
+    A role that is not known to be setup's, or that others have too, is always kept. So are the VM folder, the custom attribute
+    and a local ESXi user: the end of the report says what is left and how to delete it."""
     from . import access
 
     def body():
+        if delete_user:
+            raise ConfigError(f"--delete-user is no longer available, and nothing was changed. {access.UNSEEN}",
+                              hint="Run `vmdeploy access remove` without it to take the access away. Then, if nobody uses the "
+                                   f"user, {access.BY_HAND['user']}.")
+        _needs_yes(yes, "Removing a deploy account's access")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             _check_admin(conn)
             found = access.find_existing(conn, role_name)
-            principals = {x.lower() for x in found.principals()}
+            # A role that is not shown to be setup's is never deleted, whatever is answered or given here.
+            unproven = [k for k in found.kept if not k.ours]
+            kept = "; ".join(f"role {k.name}: {k.why()}" for k in found.kept)
+            where = access.role_admin(conn)
+            if unproven and (found.nothing_to_remove and not found.folders or any(k.name == role_name for k in unproven)):
+                # What else setup made is named here as well. How to delete it is not: the access may still be in use.
+                staying = _not_deleted(conn, found)
+                raise ConfigError(f"Nothing was changed. {kept[0].upper()}{kept[1:]}.",
+                                  hint=f"vmdeploy only deletes roles it can tell are its own. Manage this one in {where}: "
+                                       "deleting a role there also takes it away from everyone who has it. If an earlier "
+                                       "setup made it: see the README, \"When a role is not recognised\"."
+                                       + (f" {staying}" if staying else "")
+                                       + ("" if conn.is_vcenter else f" {UNKNOWN_USERS}"))
+            if found.kept and found.nothing_to_remove and not found.folders:
+                console.print(f"Nothing else to remove. Kept {esc(kept)}. Take it away from them in {where}, then run "
+                              "this again.")
+                _say_what_stays(conn, found, roles=False)
+                return
+            accounts = found.principals()
+            principals = {x.lower() for x in accounts}
 
             def is_deploy_profile(pr: Profile) -> bool:
                 if pr.name == conn.profile.name or pr.host != conn.profile.host or not pr.username:
@@ -1305,32 +1401,22 @@ def access_remove(
 
             store = ProfileStore()
             profiles = [pr for pr in store.list() if is_deploy_profile(pr)]
-            kept_others = [f"{name} (for {owner or 'an unknown account'})" for name, owner in found.other_folders]
+            kept_others = found.others()
             if found.empty and not profiles:
                 console.print(f"No access created by `vmdeploy access setup` (role '{esc(role_name)}') was found.")
                 if kept_others:
                     console.print(f"[dim]Folders vmdeploy created for other accounts or setups (not touched): "
-                                  f"{esc(', '.join(kept_others))}. Check the role name (--role-name).[/]")
+                                  f"{esc(kept_others)}. Check the role name (--role-name).[/]")
+                _say_what_stays(conn, found)
+                if not conn.is_vcenter:
+                    console.print(f"[dim]{UNKNOWN_USERS}[/]")
                 return
             # VMs in the account's folder(s): asked about before the account's rights and profile are gone
-            # (afterwards only an administrator can delete them).
-            deploy_role_id = found.roles.get(role_name)
-            folders_seen: dict[str, object] = {}
-            for perm in found.permissions:
-                ent = perm.entity
-                if (conn.is_vcenter and perm.roleId == deploy_role_id and perm.propagate and ent is not None
-                        and type(ent).__name__.endswith("Folder")):
-                    folders_seen[ent._moId] = ent  # noqa: SLF001
-            for f, _name, _items in found.folders:
-                folders_seen[f._moId] = f  # noqa: SLF001
-            # Names and "deployed by vmdeploy" for every VM, one request per folder (a VM not read counts as not ours:
-            # never deleted, its folder kept). A VM is deleted only if the plan said so AND it is still marked right
-            # before its deletion (access.delete_planned).
-            leftover_vms = access.vms_in_folders(conn, folders_seen.values())
-            marked = {r.vm._moId: r.ours for _, recs in leftover_vms for r in recs}  # noqa: SLF001
-
-            def is_ours(vm) -> bool:
-                return marked.get(vm._moId, False)  # noqa: SLF001
+            # (afterwards only an administrator can delete them). Names and Notes of every VM, one request per folder. A VM is
+            # deleted only if the plan said so AND the same holds right before its deletion (access.delete_planned).
+            leftover_vms = access.vms_in_folders(conn, found.vm_folders(conn), found.permissions)
+            deletable = [r for _, recs in leftover_vms for r in recs if r.ours and not r.kept]
+            to_remove = bool(found.permissions or found.roles or profiles)
 
             with p.section("To be removed"):
                 t = Table("What", "Details")  # names are escaped: '[' is allowed in folder and role names
@@ -1338,92 +1424,140 @@ def access_remove(
                     t.add_row("Permission", esc(f"{perm.principal} on {access.entity_label(perm.entity)}"))
                 for n in found.roles:
                     t.add_row("Role", esc(n))
-                for u in found.local_users:
-                    t.add_row("Local ESXi user", esc(u))
-                for u in found.unverified_users:
-                    t.add_row("Local ESXi user", f"{esc(u)} (only if you confirm below)")
-                folder_rows = []
-                for f, fname, items in found.folders:
-                    # --delete-vms, or the question below, may empty it: the plan must not promise it is kept
-                    may_empty = (bool(items) and (delete_vms or p.interactive)
-                                 and access.emptied_by_deleting_vms(f, is_ours))
-                    folder_rows.append((items, may_empty))
-                    t.add_row("VM folder", _folder_plan_row(fname, items, may_empty))
                 for pr in profiles:
                     t.add_row("Local profile", f"{esc(pr.name)} and its saved password, if any")
-                label = access.label_plan(folder_rows, bool(found.other_folders), found.orphan_label)
-                if label:
-                    t.add_row("Custom attribute", f"'{access.FOLDER_MARKER_FIELD}' ({label})")
-                console.print(t)
+                if to_remove:
+                    console.print(t)
+                else:
+                    console.print(f"Nothing: no permission or role that `vmdeploy access setup` made (role '{esc(role_name)}') was "
+                                  "found.")
+                for k in found.kept:
+                    warn(f"Role {k.name} is kept: {k.why()}. Manage it in {where}.")
+                if found.unrecorded:
+                    warn("Only the computer that ran `vmdeploy access setup` knows every permission it set. If that was another "
+                         "one, cancel and run `vmdeploy access remove` there.")
                 if kept_others:
                     console.print(f"[dim]Not touched: folders vmdeploy created for other accounts or setups: "
-                                  f"{esc(', '.join(kept_others))}.[/]")
-                vm_action = "keep"
+                                  f"{esc(kept_others)}.[/]")
+                if staying := _not_deleted(conn, found):
+                    console.print(esc(staying))
+                vm_action = "delete" if delete_vms else "keep"
                 if leftover_vms:
-                    vt = Table("VM in the account's folder", "Folder", "Deployed by vmdeploy")
+                    vt = Table("VM in the account's folder", "Folder", "Deployed by this account")
                     for fname, recs in leftover_vms:
                         for r in recs:
-                            vt.add_row(esc(r.name), esc(fname), "yes" if r.ours else "no (never deleted here)")
+                            vt.add_row(esc(r.name), esc(fname), "no, not even by vmdeploy: KEPT" if not r.ours else
+                                       esc(f"KEPT: {r.kept}") if r.kept else "yes")
                     console.print(vt)
                     total = sum(len(recs) for _, recs in leftover_vms)
-                    if delete_vms:
-                        vm_action = "delete"
-                    elif p.interactive:
+                    if not deletable:
+                        warn(f"{total} VM(s) in the account's folder are kept.")
+                    elif not delete_vms and p.interactive:
                         vm_action = p.select(
                             f"The account's folder still holds {total} VM(s). What should happen to them?", [
-                                ("Keep them (remove only the access; the folder stays)", "keep"),
-                                ("Delete them now (power off + delete, only VMs deployed by vmdeploy), then remove "
-                                 "everything", "delete"),
+                                ("Keep them (remove only the access; later they can only be deleted one by one, with "
+                                 "`vmdeploy destroy`)", "keep"),
+                                (f"Delete the {len(deletable)} listed with \"yes\" now (power off + delete), then remove the "
+                                 "access", "delete"),
                                 ("Cancel (nothing is changed)", "cancel")], default="keep", auto_single=False)
                         if vm_action == "cancel":
                             raise UserAborted("Cancelled. Nothing was changed.")
-                    else:
-                        warn(f"{total} VM(s) in the account's folder are kept. Pass --delete-vms to delete the ones "
-                             "vmdeploy deployed.")
-                for u in found.unverified_users:
-                    # Never delete an account on a guess: the server did not confirm setup created it.
-                    if u in (delete_user or []) or p.confirm(
-                            f"Also delete local user '{u}'? It has the vmdeploy role, but the host does not confirm "
-                            "vmdeploy created it.", default=False, assume=False):
-                        found.local_users.append(u)
-                    else:
-                        warn(f"Local user '{u}' will be kept; only its vmdeploy permission is removed.")
+                    elif not delete_vms:
+                        warn(f"{total} VM(s) in the account's folder are kept. --delete-vms deletes the ones that this account "
+                             "deployed, but only together with its access. Later: one by one, with `vmdeploy destroy`.")
+                if not to_remove:  # no VM is deleted either: no account loses its deploy permission on their folder
+                    _say_what_stays(conn, found, _kept_vms(leftover_vms))
+                    return
                 if not p.confirm("Remove all of this?", default=False, assume=True):
                     raise UserAborted("Cancelled. Nothing was changed.")
+
             def shown(text: str) -> None:  # as it happens: a failure part-way still shows what was already done
                 p.record("Removed", text)
 
             deleted_isos: list[tuple[str | None, str]] = []
-            if vm_action == "delete":  # each only if the plan said yes and it is still marked right before
-                _deleted, deleted_isos = access.delete_planned(conn, leftover_vms, warn, on_removed=shown)
-                # the folders may be empty now
-                found.folders = [(f, n, len(f.childEntity or [])) for f, n, _ in found.folders]
-            access.remove(conn, found, on_removed=shown)
-            access.record_removed(conn.profile.endpoint, found.principals())
-            for u in found.local_users:  # local ESXi users deleted by remove: nothing left to remind about
-                access.forget_account(conn.profile.endpoint, u)
-            secrets_left = []
+            if vm_action == "delete":
+                _deleted, deleted_isos = access.delete_planned(conn, leftover_vms, found.permissions, warn, on_removed=shown)
+            planned_kept = {k.name for k in found.kept}
+            try:
+                access.remove(conn, found, on_removed=shown)
+            except BaseException:
+                warn("The removal stopped part-way: what is listed above was removed, the rest may still be there. Run "
+                     "`vmdeploy access remove` again to finish it.")
+                with contextlib.suppress(Exception):  # why it stopped matters more
+                    access.forget_access(conn, (), found.removed)
+                raise
+            for perm in found.changed:
+                warn(f"The permission of {perm.principal} on {access.entity_label(perm.entity)} was changed by someone "
+                     "else in the meantime, so it was kept.")
+            for k in found.kept:
+                if k.name not in planned_kept:  # given to someone since the plan
+                    warn(f"Role {k.name} was kept: {k.why()}.")
+            access.forget_access(conn, found.roles.values(), found.removed)
+            access.record_removed(conn.profile.endpoint, accounts)
+            secrets_left, default_gone = [], False
             for pr in profiles:
-                _deleted, ok = credentials.delete_secrets(pr)
-                store.remove(pr.name)
+                _secret, ok = credentials.delete_secrets(pr)
+                default_gone = store.remove(pr.name) or default_gone
                 log.info("Removed: Local profile %s", pr.name, extra=FILE_ONLY)
                 shown(f"Local profile {pr.name}")
                 if not ok:
                     secrets_left.append(pr)
             for pr in secrets_left:
                 _warn_secret_left(pr)
+            if default_gone:
+                _say_no_default(store)
             _offer_iso_cleanup(conn, p, deleted_isos, delete_iso)
-            if conn.is_vcenter and found.principals():  # names escaped: '[' is allowed in folder names
-                users = esc(", ".join(found.principals()))
-                kept = [esc(n) for _f, n, items in found.folders if items]
-                console.print(f"[bold]Still to do by hand, if no longer needed:[/] the account itself ({users}) is "
-                              "not deleted, because the vSphere API cannot delete vCenter Single Sign-On users. Delete it "
-                              "in the vSphere Client (Administration > Single Sign On > Users and Groups)."
-                              + (f" Folder(s) {', '.join(kept)} still hold VMs: delete or move them, then run "
-                                 "`vmdeploy access remove` again." if kept else "")
-                              + ("" if found.folders else " A folder you created yourself for this account is kept; "
-                                 "delete it there once it is empty."))
+            if accounts:
+                left = access.remaining_permissions(conn, accounts)
+                console.print("[bold]Permissions these accounts still have:[/] " + (
+                    "could not be read. Check them" if left is None else
+                    f"{esc('; '.join(left))}. Check them" if left else
+                    "none that your account sees. There may be more")
+                    + (" in the vSphere Client: one on an object that is hidden from your account, a global permission and one "
+                       "through a group are not listed here." if conn.is_vcenter else
+                       " in the ESXi Host Client: one on an object that is hidden from your account and one through a group are "
+                       "not listed here."))
+            _say_what_stays(conn, found, _kept_vms(leftover_vms), accounts if conn.is_vcenter else [])
+            if accounts and conn.is_vcenter and not found.folders:
+                console.print("[dim]A folder that you created yourself for this account stays too.[/]")
     _run(body)
+
+
+def _kept_vms(folder_vms) -> list[str]:
+    """The names of the VMs in the account's folder that vmdeploy deployed, for whichever account, and that are still there."""
+    return [r.name for _folder, recs in folder_vms for r in recs if r.ours and not r.deleted]
+
+
+UNKNOWN_USERS = "Users of the host that a setup from another computer made are not known here."
+
+
+def _not_deleted(conn, found) -> str:
+    """What `access remove` will not delete, and why, in one paragraph; "" when there is nothing."""
+    from . import access
+
+    staying = access.for_a_person(conn, found)
+    return (f"Not deleted: {'; '.join(f'{what} ({state})' for what, state, _todo in staying)}. {access.UNSEEN}" if staying
+            else "")
+
+
+def _say_what_stays(conn, found, vms: list[str] = (), accounts: list[str] = (), roles: bool = True) -> None:
+    """What `access remove` leaves for a person to check and delete. Nothing is said when nothing is left."""
+    from . import access
+
+    lines = [f"{what}: {state}. {todo}." for what, state, todo in access.for_a_person(conn, found)]
+    if vms:
+        lines.append(f"{len(vms)} VM(s) deployed by vmdeploy: {', '.join(vms[:10])}{' ...' if vms[10:] else ''}. To delete one: "
+                     "`vmdeploy destroy NAME` (shows the VM and asks), or the vSphere Client.")
+    if roles:
+        lines += [f"Role {k.name}: {k.why()}. Manage it in {access.role_admin(conn)}." for k in found.kept]
+    if accounts:
+        lines.append(f"The account itself: {', '.join(accounts)}. The vSphere API cannot delete vCenter Single Sign-On users: "
+                     "delete it in the vSphere Client (Administration > Single Sign On > Users and Groups), or in the directory "
+                     "it is from.")
+    if lines:
+        console.print("[bold]Still there, for you to delete by hand if nobody uses it:[/]")
+        for line in lines:
+            console.print(f"- {esc(line)}")
 
 
 @app.command()
@@ -1436,23 +1570,23 @@ def doctor(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint: F
         conn, _p = _connect(profile, yes, trust_fingerprint)
         with conn:
             t = Table(show_header=False, box=None, padding=(0, 2))
-            t.add_row("Server", conn.product)
-            t.add_row("API", f"{conn.about.apiType} {conn.about.apiVersion}")
-            t.add_row("Signed in as", conn.user)
+            t.add_row("Server", esc(conn.product))
+            t.add_row("API", esc(f"{conn.about.apiType} {conn.about.apiVersion}"))
+            t.add_row("Signed in as", esc(conn.user))
             from .trust import shown
 
-            t.add_row("Certificate", f"{conn.decision.describe()} ({shown(conn.decision.cert.subject)})")
+            t.add_row("Certificate", f"{esc(conn.decision.describe())} ({shown(conn.decision.cert.subject)})")
             from .crypto import key_provider
 
             kp = key_provider(conn)
             t.add_row("Key provider", {"yes": "[green]available[/]", "no": "[yellow]none[/]",
-                                       "unknown": "unknown"}[kp.status] + f" ({kp.detail}; needed for a virtual TPM)")
+                                       "unknown": "unknown"}[kp.status] + f" ({esc(kp.detail)}; needed for a virtual TPM)")
             clock_note = _clock_check(conn)
             if clock_note:
                 t.add_row("Server clock", clock_note)
             inv = discover(conn)
             for dc in inv.datacenters.values():
-                t.add_row(f"Datacenter {dc.name}", f"{len(dc.clusters)} cluster(s), {len(dc.hosts)} host(s), "
+                t.add_row(esc(f"Datacenter {dc.name}"), f"{len(dc.clusters)} cluster(s), {len(dc.hosts)} host(s), "
                                                    f"{len(dc.datastores)} datastore(s), "
                                                    f"{len(dc.usable_networks())} VM network(s)")
             console.print(t)
@@ -1479,7 +1613,7 @@ def doctor(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint: F
                                       "until an administrator grants it (for example with `vmdeploy access setup`).[/]")
                         for kind in lacking:
                             for label, ids in privileges.closest_partial(kind):
-                                console.print(f"  [yellow]{kind}: {label} has some, but is missing "
+                                console.print(f"  [yellow]{kind}: {esc(label)} has some, but is missing "
                                               f"{', '.join(ids)}[/]")
                     else:
                         console.print("[green]Everything a deployment needs is available in the places above.[/]")
@@ -1497,8 +1631,8 @@ def doctor(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint: F
             from .access import find_all_setups
             setups = find_all_setups(conn)
             if setups:
-                console.print(f"Deploy access created by `vmdeploy access setup`: role(s) {', '.join(setups)}. "
-                              "An administrator can delete it with `vmdeploy access remove`.")
+                console.print(f"Role(s) named like those of `vmdeploy access setup`: {esc(', '.join(setups))}. "
+                              "An administrator can take that access away with `vmdeploy access remove`.")
                 from .access import missing_from_role
                 for role_name in setups:
                     lacking_privs = missing_from_role(conn, role_name)
@@ -1519,20 +1653,21 @@ def inventory(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint
         conn, _ = _connect(profile, yes, trust_fingerprint)
         with conn:
             for dc in discover(conn).datacenters.values():
-                console.rule(f"Datacenter {dc.name}")
+                console.rule(esc(f"Datacenter {dc.name}"))
                 th = Table("Host", "Cluster", "State", "Cores", "RAM free/total", "vCPU alloc")
                 for h in dc.hosts.values():
                     th.add_row(esc(h.name), esc(h.cluster or "-"), "maintenance" if h.maintenance else h.connection_state,
-                               str(h.cpu_cores), f"{h.mem_free_gb:.0f}/{h.mem_bytes / GiB:.0f} GB", str(h.allocated_vcpus))
+                               str(h.cpu_cores), f"{h.mem_free_gb:.0f}/{h.mem_bytes / GiB:.0f} GB",
+                               str(h.allocated_vcpus) if h.allocation_known else "?")
                 console.print(th)
                 td = Table("Datastore", "Type", "Free", "Capacity", "Provisioned", "Hosts")
                 for d in dc.datastores.values():
-                    td.add_row(esc(d.display_name), d.type, f"{d.free / GiB:.0f} GB", f"{d.capacity / GiB:.0f} GB",
+                    td.add_row(esc(d.display_name), esc(d.type), f"{d.free / GiB:.0f} GB", f"{d.capacity / GiB:.0f} GB",
                                f"{d.provisioned / max(d.capacity, 1) * 100:.0f}%", str(len(d.hosts)))
                 console.print(td)
                 tn = Table("Network", "Type")
                 for n in dc.usable_networks():
-                    tn.add_row(esc(n.label().rsplit("  (", 1)[0]), n.label().rsplit("  (", 1)[-1].rstrip(")"))
+                    tn.add_row(esc(n.label().rsplit("  (", 1)[0]), esc(n.label().rsplit("  (", 1)[-1].rstrip(")")))
                 console.print(tn)
     _run(body)
 
@@ -1553,7 +1688,7 @@ def list_vms(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerprint:
                 notes = props.get("config.annotation")
                 if vmnotes.is_marked(notes):
                     t.add_row(esc(str(props.get("name", "?"))), str(props.get("runtime.powerState", "?")),
-                              str(props.get("guest.ipAddress") or ""),
+                              esc(str(props.get("guest.ipAddress") or "")),  # reported by the guest
                               esc(vmnotes.field(notes, "deployed")))  # anyone may edit Notes: never markup
             console.print(t)
     _run(body)
@@ -1571,7 +1706,7 @@ def destroy(name: Annotated[str | None, typer.Argument(help="The VM to delete (o
                 "--batch", metavar="RESULTS.json|latest",
                 help="Delete the VMs a batch deployed, from its results file (repeat for a batch and its "
                      "retries; `latest`: the newest in the log folder): one sign-in, one list, one confirmation. "
-                     "Only VMs this tool deployed.")] = None
+                     "Only VMs this tool deployed, on the server they were deployed to.")] = None
             ) -> None:
     """Power off and permanently delete a VM, or every VM of a batch (only VMs this tool deployed, unless --force)."""
     from .deploy import Deployment  # noqa: F401 - shared helpers
@@ -1591,6 +1726,7 @@ def destroy(name: Annotated[str | None, typer.Argument(help="The VM to delete (o
 
         check_arguments()
         files = _results_files(batch)  # before signing in: a missing file is refused straight away
+        _needs_yes(yes, "Deleting a batch's VMs")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             code, used_isos = destroy_batch(conn, p, files)
@@ -1605,29 +1741,32 @@ def destroy(name: Annotated[str | None, typer.Argument(help="The VM to delete (o
 
     def body():
         check_arguments()
+        _needs_yes(yes, f"Deleting '{name}'")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
-            root = None
-            if datacenter:
-                from .inventory import discover
+            from . import isocopies
+            from .inventory import IDENTITY_PROPS, changed_since_read, discover, existing_vm
 
-                dcs = discover(conn, datacenter).datacenters
+            root = None
+            dcs = discover(conn, datacenter).datacenters
+            if datacenter:
                 if datacenter not in dcs:
                     raise ConfigError(f"No datacenter named '{datacenter}'.")
                 root = dcs[datacenter].vm_folder
             # the VM, its Notes and its CD/DVD drives in one read (an unreadable configuration is simply missing)
-            found = find_vm_with(conn, name, ["config.annotation", "config.hardware.device"], root=root)
+            found = find_vm_with(conn, name, [*IDENTITY_PROPS, "config.hardware.device"], root=root)
             if found is None:
                 raise ConfigError(f"No VM named '{name}'.")
             vm, props = found
-            from . import isocopies, vmnotes
-
-            ours = vmnotes.is_marked(props.get("config.annotation"))
-            if not ours and not force:
+            seen = existing_vm(vm, props, *dcs.values())
+            if not seen.marked and not force:
                 raise ConfigError(f"'{name}' was not deployed by this tool.", hint="Use --force to delete it anyway.")
-            if not p.confirm(f"Permanently delete '{name}' and its disks? This cannot be undone.", default=False,
-                             assume=True):
+            # a name alone does not say which VM it is: show the server and the place too
+            if not p.confirm(f"Permanently delete '{name}' ({seen.where}) on {conn.profile.endpoint} and its disks? "
+                             "This cannot be undone.", default=False, assume=True):
                 raise UserAborted("Nothing was deleted.")
+            if why := changed_since_read(conn, seen):  # the confirmation may have waited a long time
+                raise DeploymentError(f"'{name}' was not deleted: {why}")
             from .access import delete_vm
 
             attached = [path for _dc, path in isocopies.copies_attached(props.get("config.hardware.device"), None)]
@@ -1654,16 +1793,20 @@ def _offer_iso_cleanup(conn, p: Prompter, copies: list[tuple[str | None, str]], 
     from .inventory import discover
 
     pairs = sorted(set(copies), key=lambda c: (c[1], c[0] or ""))  # the same path may be in two datacenters
+    kept = f"The ISO cop{'y was' if len(pairs) == 1 else 'ies were'} kept"
     try:
-        users = isocopies.iso_users(conn)
+        usage = isocopies.iso_usage(conn)
     except VmDeployError as e:  # the VM is already deleted: keep the copies rather than guess
-        warn(f"{e.message} The ISO cop{'y was' if len(pairs) == 1 else 'ies were'} kept; "
-             "`vmdeploy images prune` can delete unused copies later.")
+        warn(f"{e.message} {kept}; `vmdeploy images prune` can delete unused copies later.")
         return
-    unused = [(dc, pth) for dc, pth in pairs if not users.get(isocopies.norm(pth))]
-    for pth in sorted({pth for _dc, pth in pairs if users.get(isocopies.norm(pth))}):
-        console.print(f"[dim]Kept {esc(pth)}: still used by {esc(', '.join(users[isocopies.norm(pth)]))}.[/]")
+    unused = [(dc, pth) for dc, pth in pairs if not usage.of(pth)]
+    for pth in sorted({pth for _dc, pth in pairs if usage.of(pth)}):
+        console.print(f"[dim]Kept {esc(pth)}: still used by {esc(', '.join(usage.of(pth)))}.[/]")
     if not unused:
+        return
+    if usage.doubt:
+        if delete_iso is not False:
+            warn(f"{kept}: {usage.doubt}. `vmdeploy images prune` can delete unused copies later.")
         return
     in_several = {pth for pth, n in Counter(pth for _dc, pth in pairs).items() if n > 1}
 
@@ -1672,30 +1815,40 @@ def _offer_iso_cleanup(conn, p: Prompter, copies: list[tuple[str | None, str]], 
 
     inv = discover(conn)
     for dc, pth in unused:
+        if why := isocopies.shared_doubt(conn, inv, pth, dc):
+            console.print(f"[dim]Kept {esc(named(dc, pth))}: {esc(why)}.[/]")
+            continue
         if delete_iso is None:
             remove = p.confirm(f"Also delete the ISO copy {named(dc, pth)}? No other VM uses it; keeping it makes the "
                                "next deployment to this datastore faster.", default=False, assume=False,
                                field_name="--delete-iso")
         else:
             remove = delete_iso
-        if remove:
-            isocopies.delete(conn, inv, pth, dc)
-            p.record("Deleted ISO copy", named(dc, pth))
-        else:
+        if not remove:
             console.print(f"[dim]Kept {esc(named(dc, pth))} (`vmdeploy images prune` lists and deletes unused copies "
                           "later).[/]")
+            continue
+        try:
+            isocopies.delete_unused(conn, inv, pth, dc)
+            p.record("Deleted ISO copy", named(dc, pth))
+        except isocopies.StillNeeded as e:  # e.g. attached to a VM while the question was open
+            warn(e.message)
 
 
 # ------------------------------------------------------------------------------------------------ images
 @images_app.command("list")
 def images_list() -> None:
     """Show local images, cached downloads and presets."""
+    _run(_list_images)
+
+
+def _list_images() -> None:
     from .images import cache_entries, list_local_images, load_presets
     from .paths import images_dir
 
     # The folder is printed on its own line: as a table title a long path wraps a few characters per line.
     local = list_local_images()
-    console.print(f"[bold]Local images[/] for --local / --pick-local, in: {images_dir()}", highlight=False)
+    console.print(f"[bold]Local images[/] for --local / --pick-local, in: {esc(str(images_dir()))}", highlight=False)
     if local:
         t = Table("File", "Size")
         for f in local:
@@ -1705,8 +1858,9 @@ def images_list() -> None:
         console.print("  (none yet: copy .ova, .ovf or .iso files into that folder)")
     t2 = Table("File", "Size", "SHA-256", "Source", title="Download cache")
     for f, meta in cache_entries():
-        t2.add_row(esc(f.name), f"{f.stat().st_size / 2**30:.2f} GB", (meta.get("sha256") or "")[:16] + "...",
-                   esc(meta.get("url", "")))
+        sha = meta.get("sha256")
+        t2.add_row(esc(f.name), f"{f.stat().st_size / 2**30:.2f} GB", esc(f"{str(sha)[:16]}..." if sha else "unknown"),
+                   esc(str(meta.get("url") or "")))
     console.print(t2)
     t3 = Table("Preset", "Description", title="Presets (--preset)")
     for n, pr in load_presets().items():
@@ -1717,7 +1871,9 @@ def images_list() -> None:
 @images_app.command("pull")
 def images_pull(preset: Annotated[str | None, typer.Option(help="Preset to download.")] = None,
                 url: Annotated[str | None, typer.Option(help="URL to download.")] = None,
-                sha256: Annotated[str | None, typer.Option(help="Expected SHA-256 (for --url).")] = None) -> None:
+                sha256: Annotated[str | None, typer.Option(help="Expected SHA-256 of the image.")] = None,
+                refresh: Annotated[bool, typer.Option("--refresh", help="Download it again, even if a copy is in the "
+                                                      "cache.")] = False) -> None:
     """Download and verify an image into the cache without deploying it."""
     from rich.progress import BarColumn, Progress, TextColumn
 
@@ -1735,8 +1891,10 @@ def images_pull(preset: Annotated[str | None, typer.Option(help="Preset to downl
                 tid = prog.add_task(esc(desc), total=total)
                 return lambda n: prog.advance(tid, n)
             img = resolve("preset" if preset else "url", preset or url, sha256=sha, prompter=Prompter(False),
-                          progress_factory=factory)
+                          progress_factory=factory, refresh=refresh)
         console.print(f"[green]Ready:[/] {esc(str(img.path))}\n  {esc(img.integrity)}")
+        for w in img.warnings:
+            warn(w)
     _run(body)
 
 
@@ -1746,18 +1904,20 @@ def images_prune(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
                      "--delete-unused", help="With --yes: delete every copy no VM uses (without --yes you choose).")]
                  = False) -> None:
     """List the ISO copies vmdeploy left on datastores (vmdeploy-iso/), which VMs use them, and delete unused ones."""
-    from . import isocopies
+    from . import isocopies, isolib
     from .inventory import discover
     from .units import human_size
 
     def body():
+        if delete_unused:  # without it this only lists them
+            _needs_yes(yes, "Deleting the unused ISO copies")
         conn, p = _connect(profile, yes, trust_fingerprint)
         with conn:
             inv = discover(conn)
             skipped: list[str] = []
             with console.status("Looking for vmdeploy-iso/ folders on all datastores..."):
                 found = isocopies.copies(inv, skipped)
-                users = isocopies.iso_users(conn)
+                usage = isocopies.iso_usage(conn)
                 empty = isocopies.empty_folders(inv)
             if skipped:
                 console.print(f"[yellow]Not searched ({len(skipped)} datastore(s) this account may not browse): "
@@ -1776,18 +1936,34 @@ def images_prune(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
             t = Table("Where", "ISO copy", "Size", "Used by")
             unused = []
             several = len(inv.datacenters) > 1  # datastore names repeat across datacenters: say which one
+            doubts: dict[str, None] = {}  # each reason once, in the order found
             for iso in found:
-                who = users.get(isocopies.norm(iso.full), [])
-                if not who:
+                who = usage.of(iso.full)
+                doubt = "" if who else usage.doubt or isocopies.shared_doubt(conn, inv, iso.full,
+                                                                             iso.datacenter or None)
+                if doubt:
+                    doubts[doubt] = None
+                elif not who:
                     unused.append(iso)
                 where = iso.label().split(" › ", 1)[0]
                 t.add_row(esc(f"{iso.datacenter}: {where}" if several else where), esc(iso.full),
-                          human_size(iso.size), esc(", ".join(who)) if who else "[green]no VM[/]")
+                          human_size(iso.size), esc(", ".join(who)) if who else
+                          "[yellow]not found out[/]" if doubt else "[green]no VM[/]")
             console.print(t)
             console.print("[dim]Copies are kept so later deployments to that datastore need no upload or copy. Copies "
-                          "in use by a VM cannot be deleted here.[/]")
+                          "in use by a VM cannot be deleted here. A VM of another vCenter Server that shares the "
+                          "datastore is not seen.[/]")
+            if any(isolib.is_upload(i.path) for i in found):
+                console.print("[dim]A name with '.vmdeploy-upload-' in it: that ISO is being uploaded right now, its upload "
+                              "broke off, or it could not be given its own name. Keep it while somebody deploys an ISO "
+                              "to that datastore.[/]")
+            for doubt in doubts:
+                warn(f"A copy marked 'not found out' is kept: {doubt}.")
             if not unused:
-                console.print("Every copy is in use; nothing to delete.")
+                if doubts and delete_unused:
+                    raise DeploymentError("Nothing was deleted: whether a VM uses the copies could not be found out "
+                                          "(see above).")
+                console.print("Nothing to delete." if doubts else "Every copy is in use; nothing to delete.")
                 return
             if not p.interactive:
                 picked = list(range(len(unused))) if delete_unused else []
@@ -1800,10 +1976,16 @@ def images_prune(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
                                     minimum=0)
             if picked and p.confirm(f"Delete {len(picked)} ISO copy(ies)? The original images are not affected.",
                                     default=False, assume=True):
+                usage = isocopies.iso_usage(conn)  # again: the list may have been open for a long time
+                if usage.doubt:
+                    raise DeploymentError(f"Nothing was deleted: {usage.doubt}.")
                 for n in picked:
                     iso = unused[n]
-                    isocopies.delete(conn, inv, iso.full, iso.datacenter or None)
-                    p.record("Deleted ISO copy", iso.full)
+                    try:
+                        isocopies.delete_unused(conn, inv, iso.full, iso.datacenter or None, usage)
+                        p.record("Deleted ISO copy", iso.full)
+                    except isocopies.StillNeeded as e:
+                        warn(e.message)
             elif not picked:
                 console.print("Nothing deleted.")
     _run(body)
@@ -1812,10 +1994,15 @@ def images_prune(profile: ProfileOpt = None, yes: YesOpt = False, trust_fingerpr
 @images_app.command("clear-cache")
 def images_clear() -> None:
     """Delete downloaded images and OVA/OVF copies read from datastores from this computer's cache."""
-    from .images import clear_cache
+    def body():
+        from .images import cache_entries, clear_cache
 
-    n, size = clear_cache()
-    console.print(f"Removed {n} cached image(s), {size / 2**30:.1f} GB freed.")
+        n, size = clear_cache()
+        console.print(f"Removed {n} cached image(s), {size / 2**30:.1f} GB freed.")
+        if left := [f.name for f, _meta in cache_entries()]:
+            raise ConfigError(f"Could not delete {', '.join(left)}.",
+                              hint="Another run may be using it. Try again when that has ended.")
+    _run(body)
 
 
 # ------------------------------------------------------------------------------------------------ logs
@@ -1925,8 +2112,11 @@ def _show_logs(count: int) -> None:
             if not b.readable:
                 t.add_row(when, "", "", "[red]cannot be read[/]", esc(f.name))
                 continue
-            style = "green" if b.deployed == b.total else ("yellow" if b.deployed else "red")
-            result = f"{b.deployed} of {b.total}" + (f" ({b.problems} with problems)" if b.problems else "")
+            style = "yellow" if b.deployed or not b.finished else "red"
+            if b.deployed == b.total and b.finished:
+                style = "green"
+            result = f"{b.deployed} of {b.total}" + (f" ({b.problems} with problems)" if b.problems else "") + (
+                "" if b.finished else " (running, or stopped before its end)")
             # a local or datastore image by its file name: its full path made the table too wide to read
             t.add_row(when, esc(b.datacenter), esc(isolib.file_name(b.image) if b.image else ""),
                       f"[{style}]{result}[/]", esc(f.name))

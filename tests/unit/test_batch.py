@@ -241,7 +241,7 @@ def test_destroy_batch_reads_results_files(tmp_path):
 
     from vsphere_vm_deployment import batch as b
 
-    uuid = "65f92227-c279-414e-83ad-18abdbc8e3a4"
+    uuid, other = "65f92227-c279-414e-83ad-18abdbc8e3a4", "11111111-2222-3333-4444-555555555555"
     first = tmp_path / "first.json"
     first.write_text(json.dumps({"batch": True, "datacenter": "DC", "vms": [
         {"name": "a", "status": "deployed", "moid": "vm-1",
@@ -250,11 +250,11 @@ def test_destroy_batch_reads_results_files(tmp_path):
         {"name": "c", "status": "failed", "kept": True, "moid": "vm-3"},
         {"name": "d", "status": "skipped"}]}))
     retry = tmp_path / "retry.json"
-    retry.write_text(json.dumps({"batch": True, "datacenter": "DC", "vcenter_uuid": "other",
+    retry.write_text(json.dumps({"batch": True, "datacenter": "DC", "vcenter_uuid": other,
                                  "vms": [{"name": "b", "status": "deployed", "moid": "vm-9"}]}))
     rows, dcs = b.load_batch_vms([first, retry])
     assert dcs == {"DC"}
-    assert {r["name"]: u for r, u in rows} == {"a": uuid, "c": None, "b": "other"}
+    assert {r["name"]: u for r, u in rows} == {"a": uuid, "c": None, "b": other}
 
     bad = tmp_path / "bad.json"
     bad.write_text("{}")
@@ -355,8 +355,8 @@ def test_live_view_restarted_after_a_pause_does_not_erase_what_was_printed(monke
 
 def test_a_row_cleaning_up_says_so_and_what_it_waits_for():
     """Seen on a real vCenter: after "Stop them and clean up", the rows said "starting" for a minute while the
-    hosts released the disks, and the footer already counted them as failed; the folder note offered a Ctrl+C
-    skip that a batch does not have."""
+    hosts released the disks, and the footer already counted them as failed; a note offered a Ctrl+C skip that a
+    batch does not have."""
     import io
     import threading
     from types import SimpleNamespace as NS
@@ -372,14 +372,13 @@ def test_a_row_cleaning_up_says_so_and_what_it_waits_for():
     slot.row.cleaning, slot.status = True, b.FAILED
     builder = object.__new__(b.VmBuilder)
     builder.view = slot.row
-    builder._status(r"Deleting the folder \[ds1] vm-1: the host may take a few minutes to release the disk "
-                    "(Ctrl+C to skip and delete it yourself later)...")
+    builder._status(r"Checking whether '\[lab] vm-1' was created (Ctrl+C to skip)...")
     view = b.BatchView([slot], "building 1 VM(s)")
     view.t0 = 0.0
     buf = io.StringIO()
     Console(file=buf, width=200).print(view._render())
     out = buf.getvalue()
-    assert "cleaning up" in out and "Deleting the folder [ds1] vm-1" in out and "release the disk" in out
+    assert "cleaning up" in out and "Checking whether '[lab] vm-1' was created..." in out
     assert "Ctrl+C" not in out and "starting" not in out and "failed" not in out
 
 
@@ -538,6 +537,11 @@ def test_a_range_is_checked_as_a_pool():
     assert "is not a range" in bp.range_problem("192.0.2.240", 1)
 
 
+def retried(*docs, gone=None):
+    """What BatchDeployment keeps of the runs it retries: these files' content, newest first."""
+    return {"retry_doc": docs[0] if docs else None, "retry_runs": [(None, d) for d in docs], "retry_gone": gone}
+
+
 def test_a_batch_hands_a_range_out_as_a_pool(monkeypatch):
     from types import SimpleNamespace as NS
 
@@ -547,44 +551,44 @@ def test_a_batch_hands_a_range_out_as_a_pool(monkeypatch):
 
     uses = [IpUse("192.0.2.240", 24, "VM 'dc01'", "net-a", "esx-a"), IpUse("192.0.2.242", 24, "VM 'web-03'", "net-a",
                                                                           "esx-a")]
-    monkeypatch.setattr(b.netcheck, "ip_uses", lambda conn: uses)
+    monkeypatch.setattr(b.netcheck, "ip_uses", lambda conn, unread=None: uses)
     slots = [b.Slot(n=k, i=k, target=NS(), name=f"web-0{k}", pattern_name=f"web-0{k}") for k in (1, 2, 3)]
     slots[2].clash = True  # web-03 exists and is replaced: it keeps its address
     plan = NS(notes=[])
     fake = NS(addresses=BatchAddresses(mode="static", range="192.0.2.240-192.0.2.245", prefix=24, gateway="192.0.2.1"),
               conn=None, name_conflict="replace", _ip_uses=None,
-              retry_doc={"vms": [{"name": "web-02", "pattern_name": "web-02", "address": "192.0.2.244/24"}]})
+              half_built={}, **retried({"vms": [{"name": "web-02", "pattern_name": "web-02", "status": "failed",
+                                                 "address": "192.0.2.244/24"}]}))
     b.BatchDeployment._give_pool_addresses(fake, slots, plan)
     assert [s.address for s in slots] == ["192.0.2.241/24", "192.0.2.244/24", "192.0.2.242/24"]
     assert plan.notes == ["Addresses from 192.0.2.240-192.0.2.245: skipped 192.0.2.240 (used by VM 'dc01')."]
     assert fake._ip_uses is uses  # read once: the checks use it too
 
 
-def test_a_retry_never_gives_an_address_the_earlier_runs_vms_hold(tmp_path, monkeypatch):
+def test_a_retry_never_gives_an_address_the_earlier_runs_vms_hold(monkeypatch):
     """Found in review: vCenter does not see a powered-off VM's address (power_on: false), so a retried VM without
     its planned address took the address of a VM the first run deployed. The results files say which VMs hold one,
     back to the first run; a VM that replaces one of them still keeps its address."""
-    import json
     from types import SimpleNamespace as NS
 
     from vsphere_vm_deployment import batch as b
     from vsphere_vm_deployment.manifest import BatchAddresses
     from vsphere_vm_deployment.netcheck import IpUse
 
-    first = tmp_path / "batch-1.json"  # run 1: web-03 deployed; web-05 failed and its partial VM was deleted
-    first.write_text(json.dumps({"vms": [
+    first = {"vms": [  # run 1: web-03 deployed; web-05 failed and its partial VM was deleted
         {"name": "web-03", "status": "deployed", "address": "192.0.2.242/24"},
-        {"name": "web-05", "status": "failed", "address": "192.0.2.245/24"}]}), encoding="utf-8")
-    retry_doc = {"retry_of": str(first), "vms": [  # run 2, retried now
+        {"name": "web-05", "status": "failed", "address": "192.0.2.245/24"}]}
+    retry_doc = {"vms": [  # run 2, retried now
         {"name": "web-01", "pattern_name": "web-01", "status": "deployed", "address": "192.0.2.241/24"},
         {"name": "web-02", "pattern_name": "web-02", "status": "skipped", "address": None},
         {"name": "web-04", "pattern_name": "web-04", "status": "failed", "kept": True, "address": "192.0.2.243/24"}]}
-    monkeypatch.setattr(b.netcheck, "ip_uses", lambda conn: [IpUse("192.0.2.240", 24, "VM 'dc01'", "net-a", "esx-a")])
+    monkeypatch.setattr(b.netcheck, "ip_uses", lambda conn, unread=None: [
+        IpUse("192.0.2.240", 24, "VM 'dc01'", "net-a", "esx-a")])
     slots = [b.Slot(n=k, i=k, target=NS(), name=f"web-0{k}", pattern_name=f"web-0{k}") for k in (2, 4)]
     slots[1].clash = True  # the kept web-04 is there, and replaced: it keeps its address
     plan = NS(notes=[])
     fake = NS(addresses=BatchAddresses(mode="static", range="192.0.2.240-192.0.2.246", prefix=24),
-              conn=None, name_conflict="replace", _ip_uses=None, retry_doc=retry_doc)
+              conn=None, name_conflict="replace", _ip_uses=None, half_built={}, **retried(retry_doc, first))
     b.BatchDeployment._give_pool_addresses(fake, slots, plan)
     assert [s.address for s in slots] == ["192.0.2.244/24", "192.0.2.243/24"]
     assert plan.notes == ["Addresses from 192.0.2.240-192.0.2.246: skipped 192.0.2.240 (used by VM 'dc01'), "
@@ -595,8 +599,12 @@ def test_a_retry_never_gives_an_address_the_earlier_runs_vms_hold(tmp_path, monk
     fake.name_conflict = "next-free"
     b.BatchDeployment._give_pool_addresses(fake, slots, NS(notes=[]))
     assert slots[0].address == "192.0.2.244/24"
-    # a retried run's file that is gone ends the chain quietly
-    assert b.held_addresses({"retry_of": str(tmp_path / "gone.json"), "vms": []}) == []
+    # a VM that was being built when the run stopped, and is not there: it may keep its address, no other VM gets it
+    retry_doc["vms"][1:] = [{"name": "web-02", "status": "building", "address": "192.0.2.244/24"}]
+    slots = [b.Slot(n=k, i=k, target=NS(), name=f"web-0{k}", pattern_name=f"web-0{k}") for k in (1, 2)]
+    fake.half_built = {"web-02": "web-02"}
+    b.BatchDeployment._give_pool_addresses(fake, slots, NS(notes=[]))
+    assert [s.address for s in slots] == ["192.0.2.243/24", "192.0.2.244/24"]
 
 
 def test_a_password_is_never_shown_in_a_check_failure_and_never_logged(monkeypatch):

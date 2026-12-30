@@ -46,6 +46,7 @@ class HostInfo:
     allocated_mem_mb: int
     datastores: set[str] = field(default_factory=set)
     networks: set[str] = field(default_factory=set)
+    allocation_known: bool = True  # False: the VMs' sizes could not be read, so the two totals above mean nothing
 
     @property
     def usable(self) -> bool:
@@ -62,7 +63,7 @@ class HostInfo:
     def label(self) -> str:
         state = "" if self.usable else ("  [maintenance]" if self.maintenance else f"  [{self.connection_state}]")
         return (f"{self.name}  ({self.cpu_cores} cores, {self.mem_free_gb:.0f}/{self.mem_bytes / GiB:.0f} GB RAM free, "
-                f"{self.allocated_vcpus} vCPU allocated){state}")
+                f"{self.allocated_vcpus if self.allocation_known else 'unknown'} vCPU allocated){state}")
 
 
 @dataclass
@@ -187,13 +188,17 @@ def _view(conn: Connection, root, types):
         v.Destroy()
 
 
-def collect(conn, vimtype, paths: list[str], *, root=None, strict: bool = False) -> list[tuple[object, dict]]:
+def collect(conn, vimtype, paths: list[str], *, root=None, strict: bool = False,
+            refused: list[tuple[object, str]] | None = None) -> list[tuple[object, dict]]:
     """Read some properties of every object of a type (under `root`, default the whole inventory) in one round
     trip, paged for large inventories: the one way vmdeploy reads many objects (a property read object by object
     is a request each time). A property the server leaves out is missing from the dict. By default a failure
     returns [] (informational checks must never stop a deployment); with `strict` it raises, for callers that
     would otherwise read "no VM uses this" and delete something (ISO copies) or call files orphaned (`access
-    audit`). For VMs, vm_properties is the strict form with a readable error."""
+    audit`). For VMs, vm_properties is the strict form with a readable error.
+
+    A property that is not set and one the server would not give (e.g. no permission) are both missing from the dict;
+    `refused` is given the second kind, as (object, path), for callers that must not take it for "nothing there"."""
     from pyVmomi import vmodl
 
     content = conn.content
@@ -209,6 +214,8 @@ def collect(conn, vimtype, paths: list[str], *, root=None, strict: bool = False)
         result = content.propertyCollector.RetrievePropertiesEx(specSet=[spec], options=pc.RetrieveOptions())
         while result:
             out += [(o.obj, {p.name: p.val for p in o.propSet or []}) for o in result.objects or []]
+            if refused is not None:
+                refused += [(o.obj, m.path) for o in result.objects or [] for m in o.missingSet or []]
             if not result.token:
                 break
             result = content.propertyCollector.ContinueRetrievePropertiesEx(token=result.token)
@@ -226,12 +233,39 @@ def collect(conn, vimtype, paths: list[str], *, root=None, strict: bool = False)
                 log.debug("Could not destroy the container view: %s", e)
 
 
-def _vm_allocation(conn: Connection) -> dict[str, tuple[int, int]]:
+def lists_host(conn: Connection, address: str) -> bool:
+    """Is this ESXi host in the inventory of the server signed in to, by its name there or a management address? False
+    when that cannot be read: "not known" must not pass for "one of its hosts"."""
+    from .trust import host_key
+
+    wanted = host_key(address)
+    try:
+        hosts = collect(conn, vim.HostSystem, ["name", "config.network.vnic"], strict=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Could not check whether %s is one of the server's hosts: %s", address, e)
+        return False
+    for _obj, props in hosts:
+        names = {props.get("name")}
+        for nic in props.get("config.network.vnic") or []:
+            ip = getattr(getattr(nic, "spec", None), "ip", None)
+            names.add(getattr(ip, "ipAddress", None))
+            names |= {a.ipAddress for a in getattr(getattr(ip, "ipV6Config", None), "ipV6Address", None) or []}
+        if wanted in {host_key(n) for n in names if n}:
+            return True
+    return False
+
+
+def _vm_allocation(conn: Connection) -> dict[str, tuple[int, int]] | None:
     """Host moId -> (vCPUs, memory MB) allocated to its VMs (templates excluded), read for every VM in one paged
-    request: reading each VM's full config one call at a time took minutes on large vCenters."""
+    request: reading each VM's full config one call at a time took minutes on large vCenters. None: not readable."""
     alloc: dict[str, tuple[int, int]] = {}
-    for _vm, props in collect(conn, vim.VirtualMachine, ["runtime.host", "config.template", "config.hardware.numCPU",
-                                                        "config.hardware.memoryMB"]):
+    try:
+        rows = collect(conn, vim.VirtualMachine, ["runtime.host", "config.template", "config.hardware.numCPU",
+                                                  "config.hardware.memoryMB"], strict=True)
+    except Exception as e:  # noqa: BLE001 - only sizing advice depends on it
+        log.debug("Could not read the VMs' sizes: %s", e)
+        return None
+    for _vm, props in rows:
         host = props.get("runtime.host")
         if host is None or props.get("config.template"):
             continue
@@ -263,6 +297,7 @@ def _host_info(h, cluster_name: str | None, alloc: dict[str, tuple[int, int]] | 
         allocated_mem_mb=mem,
         datastores={d.name for d in (_safe(lambda: h.datastore, []) or [])},
         networks={n.name for n in (_safe(lambda: h.network, []) or [])},
+        allocation_known=alloc is not None,
     )
 
 
@@ -402,6 +437,37 @@ def vm_properties(conn: Connection, paths: list[str], root=None) -> list[tuple[o
     return rows
 
 
+def properties_of(conn, vimtype, objs: list, paths: list[str], *,
+                  refused: list[tuple[object, str]] | None = None) -> dict[str, dict]:
+    """These properties of objects already known (ID -> properties), for those that no view lists, e.g. snapshots. In one
+    paged read; raises when it fails, also when one of them was deleted meanwhile. `refused`: as for collect."""
+    from pyVmomi import vmodl
+
+    pc = vmodl.query.PropertyCollector
+    spec = pc.FilterSpec(objectSet=[pc.ObjectSpec(obj=o, skip=False) for o in objs],
+                         propSet=[pc.PropertySpec(type=vimtype, pathSet=list(paths))])
+    out: dict[str, dict] = {}
+    result = conn.content.propertyCollector.RetrievePropertiesEx(specSet=[spec], options=pc.RetrieveOptions())
+    while result:
+        out.update((o.obj._moId, {p.name: p.val for p in o.propSet or []}) for o in result.objects or [])
+        if refused is not None:
+            refused += [(o.obj, m.path) for o in result.objects or [] for m in o.missingSet or []]
+        if not result.token:
+            break
+        result = conn.content.propertyCollector.ContinueRetrievePropertiesEx(token=result.token)
+    return out
+
+
+def snapshots_in(info) -> list[object]:
+    """Every snapshot in a VM's `snapshot` property, at any depth."""
+    out, todo = [], list(getattr(info, "rootSnapshotList", None) or [])
+    while todo:
+        node = todo.pop()
+        out.append(node.snapshot)
+        todo += node.childSnapshotList or []
+    return out
+
+
 def vm_properties_of(conn: Connection, vm, paths: list[str]) -> dict:
     """These properties of one VM in one small request (`vm.config` would download its whole configuration).
     Missing properties are left out. Raises DeploymentError when the VM cannot be read, e.g. deleted meanwhile."""
@@ -431,8 +497,17 @@ def find_vm_with(conn: Connection, name: str, paths: list[str] = (), root=None) 
     matches = [(vm, props) for vm, props in vm_properties(conn, ["name", *paths], root=root)
                if props.get("name") == name]
     if len(matches) > 1:
-        raise ConfigError(f"{len(matches)} VMs are named '{name}' (in different datacenters/folders).",
-                          hint="Pass --datacenter to choose which one.")
+        from .isocopies import datacenter_of
+
+        dcs: dict[str, int] = {}  # datacenter -> how many of them it has
+        for vm, _props in matches:
+            dc = datacenter_of(vm) or "?"
+            dcs[dc] = dcs.get(dc, 0) + 1
+        where = ", ".join(f"{n} in {dc}" if n > 1 else dc for dc, n in sorted(dcs.items()))
+        raise ConfigError(f"{len(matches)} VMs are named '{name}' (datacenters: {where}).",
+                          hint="Pass --datacenter to choose which one." if max(dcs.values()) == 1 else
+                               "VMs of one datacenter can have the same name in different folders. Rename the one you mean "
+                               "in the vSphere Client and use its new name here, or delete it there.")
     return matches[0] if matches else None
 
 
@@ -440,3 +515,118 @@ def find_vm(conn: Connection, name: str, root=None):
     """The VM called `name` under `root` (see find_vm_with), or None."""
     found = find_vm_with(conn, name, root=root)
     return found[0] if found else None
+
+
+# ------------------------------------------------------------------------------------------------ which VM is it?
+# What deletes a VM it did not just create itself (deploy --replace, destroy, destroy --batch) goes through here.
+# A name is not an identity: vCenter only keeps names unique within one folder, and another server can have the
+# same names. A VM's ID (moid) is never reused by its vCenter; its instance UUID belongs to that one VM everywhere.
+IDENTITY_PROPS = ["name", "parent", "runtime.host", "config.annotation", "config.instanceUuid"]
+
+
+@dataclass
+class ExistingVM:
+    """A VM that may be deleted, as read when the user was shown it."""
+    obj: object
+    name: str
+    folder: str  # "/Lab"; "?" when it is in no VM folder (inside a vApp)
+    folder_id: str | None
+    host: str
+    marked: bool  # its Notes carry vmdeploy's marker
+    uuid: str | None  # its instance UUID; None: not readable
+    freed: dict[str, int] | None = None  # datastore ID -> bytes its deletion frees there; None: not known
+
+    @property
+    def moid(self) -> str:
+        return self.obj._moId  # noqa: SLF001
+
+    @property
+    def where(self) -> str:
+        return f"folder {self.folder}, host {self.host}, ID {self.moid}"
+
+
+def existing_vm(vm, props: dict, *dcs: DatacenterInventory) -> ExistingVM:
+    """`props`: IDENTITY_PROPS as read with vm_properties. `dcs`: the datacenters it may be in."""
+    from . import vmnotes
+
+    folder_id = getattr(props.get("parent"), "_moId", None)
+    host_id = getattr(props.get("runtime.host"), "_moId", None)
+    return ExistingVM(
+        obj=vm, name=str(props.get("name", "?")), folder_id=folder_id,
+        folder=next((path for dc in dcs for path, obj in dc.folders.items()
+                     if getattr(obj, "_moId", None) == folder_id), "?") if folder_id else "?",
+        host=next((h.name for dc in dcs for h in dc.hosts.values() if h.moid == host_id), "?"),
+        marked=vmnotes.is_marked(props.get("config.annotation")), uuid=props.get("config.instanceUuid") or None)
+
+
+def existing_vms(conn: Connection, dc: DatacenterInventory, names: set[str]) -> dict[str, list[ExistingVM]]:
+    """Every VM of the datacenter with one of these names, in one read: several when a name is used in more than
+    one folder. Raises when the VMs cannot be read."""
+    out: dict[str, list[ExistingVM]] = {}
+    for vm, props in vm_properties(conn, IDENTITY_PROPS, root=dc.vm_folder):
+        if props.get("name") in names:
+            out.setdefault(props["name"], []).append(existing_vm(vm, props, dc))
+    return out
+
+
+def vm_to_replace(named: list[ExistingVM], name: str, folder, folder_path: str) -> tuple[ExistingVM | None, str | None]:
+    """(the VM a new `name` in `folder` replaces, why none can be). Only a VM in the folder the new one goes to is
+    ever replaced: a VM of the same name in another folder is another VM. (None, None): there is none any more."""
+    here = [x for x in named if x.folder_id and x.folder_id == getattr(folder, "_moId", None)]
+    if len(here) == 1:
+        return here[0], None
+    if here:  # not possible on vCenter; an ESXi host may allow it
+        return None, (f"{len(here)} VMs named '{name}' are in folder {folder_path} "
+                      f"({', '.join(x.moid for x in here)}): which one to replace is not clear")
+    if named:
+        return None, (f"a VM named '{name}' already exists elsewhere ({'; '.join(x.where for x in named)}), not in "
+                      f"folder {folder_path} where this one goes: only a VM in the same folder is replaced")
+    return None, None
+
+
+def changed_since_read(conn: Connection, vm: ExistingVM) -> str | None:
+    """Read `vm` again, right before its deletion: why it must not be deleted after all, or None. The user confirmed
+    the VM they were shown, maybe long ago; a VM that cannot be read any more is not deleted either."""
+    from . import vmnotes
+    from .errors import DeploymentError
+
+    try:
+        now = vm_properties_of(conn, vm.obj, IDENTITY_PROPS)
+    except DeploymentError as e:
+        return e.message
+    if display(now.get("name", "")) != vm.name:
+        return "it was renamed meanwhile"
+    if getattr(now.get("parent"), "_moId", None) != vm.folder_id:
+        return "it was moved to another folder meanwhile"
+    if (now.get("config.instanceUuid") or None) != vm.uuid:
+        return "it is not the same VM any more, or its identity cannot be read"
+    if vm.marked and not vmnotes.is_marked(now.get("config.annotation")):
+        return "its Notes no longer mark it as deployed by vmdeploy"
+    return None
+
+
+def freed_by_deleting(conn: Connection, vm) -> dict[str, int] | None:
+    """Datastore ID -> bytes that deleting `vm` frees there (what it does not share with other VMs), as vCenter last
+    measured it. None when it cannot be read."""
+    from .errors import DeploymentError
+
+    try:
+        usage = vm_properties_of(conn, vm, ["storage.perDatastoreUsage"]).get("storage.perDatastoreUsage")
+    except DeploymentError as e:
+        log.debug("storage of a VM not readable: %s", e)
+        return None
+    return None if usage is None else {_moid(u.datastore): u.unshared or 0 for u in usage}
+
+
+def server_uuid(conn: Connection) -> str | None:
+    """Which server VM IDs belong to: vCenter's instance UUID, or connected straight to an ESXi host (which has
+    none) that host's hardware UUID. None when it cannot be read."""
+    try:
+        if conn.is_vcenter:
+            return conn.about.instanceUuid or None
+        found = {props.get("summary.hardware.uuid")
+                 for _host, props in collect(conn, vim.HostSystem, ["summary.hardware.uuid"], strict=True)}
+        return found.pop() or None if len(found) == 1 else None
+    except Exception as e:  # noqa: BLE001 - the caller decides what an unknown server means
+        log.warning("Could not read which server this is: %s", e)
+        return None

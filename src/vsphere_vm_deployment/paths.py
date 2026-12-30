@@ -12,21 +12,24 @@ from platformdirs import PlatformDirs
 _dirs = PlatformDirs(appname="vsphere-vm-deployment", appauthor=False)
 
 
-def _ensure(p: Path) -> Path:
-    p.mkdir(parents=True, exist_ok=True)
+def ensure(p: Path) -> Path:
+    """A folder of vmdeploy's own: when it is made here, only this user can open it."""
+    if not p.is_dir():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.mkdir(mode=0o700, exist_ok=True)
     return p
 
 
 def config_dir() -> Path:
     """Profiles and trusted certificates. Override with VMDEPLOY_CONFIG_DIR (used by the tests)."""
     override = os.environ.get("VMDEPLOY_CONFIG_DIR")
-    return _ensure(Path(override).expanduser() if override else Path(_dirs.user_config_dir))
+    return ensure(Path(override).expanduser() if override else Path(_dirs.user_config_dir))
 
 
 def cache_dir() -> Path:
     """Downloaded images. Override with VMDEPLOY_CACHE_DIR."""
     override = os.environ.get("VMDEPLOY_CACHE_DIR")
-    return _ensure(Path(override).expanduser() if override else Path(_dirs.user_cache_dir) / "images")
+    return ensure(Path(override).expanduser() if override else Path(_dirs.user_cache_dir) / "images")
 
 
 def settings_file() -> Path:
@@ -37,23 +40,22 @@ def settings_file() -> Path:
 def read_settings() -> dict:
     """The saved settings; {} when there are none or the file cannot be read (a log_dir_problem() then says so)."""
     global _settings_problem
+    from . import localstate
+    from .errors import ConfigError
+
     _settings_problem = None
     path = settings_file()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        return localstate.read_json(path, "") or {}
+    except (OSError, ConfigError) as e:
+        _settings_problem = f"Could not read {path} ({getattr(e, 'message', e)}): its settings are ignored."
         return {}
-    except (OSError, ValueError) as e:
-        _settings_problem = f"Could not read {path} ({e}): its settings are ignored."
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def write_settings(data: dict) -> None:
-    path = settings_file()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    from . import localstate
+
+    localstate.write(settings_file(), json.dumps(data, indent=2) + "\n")
 
 
 def default_log_dir() -> Path:
@@ -81,7 +83,7 @@ def log_dir() -> Path:
     _log_problem = None
     override = os.environ.get("VMDEPLOY_LOG_DIR")
     if override:
-        return _ensure(Path(override).expanduser())
+        return ensure(Path(override).expanduser())
     chosen = read_settings().get("log_folder")
     if isinstance(chosen, str) and chosen:
         p = Path(chosen)
@@ -94,7 +96,7 @@ def log_dir() -> Path:
         except OSError as e:
             reason = e.strerror or str(e)
         _log_problem = f"The log folder {p} is not available ({reason}); using {default_log_dir()} this time."
-    return _ensure(default_log_dir())
+    return ensure(default_log_dir())
 
 
 def log_dir_problem() -> str | None:
@@ -106,7 +108,7 @@ def fallback_log_dir(reason: str) -> Path:
     """The default folder, when the chosen one turned out not to be writable."""
     global _log_problem
     _log_problem = reason
-    return _ensure(default_log_dir())
+    return ensure(default_log_dir())
 
 
 def images_dir() -> Path:

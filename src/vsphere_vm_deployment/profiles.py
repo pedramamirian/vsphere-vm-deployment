@@ -10,8 +10,9 @@ from enum import StrEnum
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from . import localstate
 from .errors import ConfigError
 from .paths import config_dir
 from .trust import host_key
@@ -89,27 +90,42 @@ class Profile(BaseModel):
         return f"[{self.host}]" if ":" in self.host else self.host
 
 
+_STORE_HINT = ("Nothing was sent or changed. Restore the file from a backup, correct it, or delete it and add the profiles "
+               "again with `vmdeploy profile add`.")
+
+
+class UnusableProfile(ConfigError):
+    """A saved profile that this version cannot use: edited by hand, or written by another version."""
+
+
 class ProfileStore:
     def __init__(self, path: Path | None = None):
         self.path = path or (config_dir() / "profiles.yaml")
 
     def _load_raw(self) -> dict:
-        if not self.path.exists():
-            return {"default": None, "profiles": {}}
+        """{"default": name or None, "profiles": {name: settings}}. A file that is not of this form is refused."""
+        text = localstate.read_text(self.path, _STORE_HINT)
         try:
-            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-        except yaml.YAMLError as e:
-            raise ConfigError(f"{self.path} is not valid YAML: {e}") from e
-        data.setdefault("profiles", {})
-        data.setdefault("default", None)
-        return data
+            data = yaml.safe_load(text or "") or {}
+        except (yaml.YAMLError, ValueError, RecursionError) as e:
+            raise localstate.damaged(self.path, f"it is not valid YAML ({e})", _STORE_HINT) from e
+        profiles = (data.get("profiles") or {}) if isinstance(data, dict) else None
+        if not isinstance(profiles, dict) or not isinstance(data.get("default"), str | None):
+            raise localstate.damaged(self.path, "it does not hold what vmdeploy writes there", _STORE_HINT)
+        return {**data, "default": data.get("default"), "profiles": {str(n): p for n, p in profiles.items()}}
+
+    def _profile(self, name: str, settings: object) -> Profile:
+        try:
+            return Profile(**{**(settings if isinstance(settings, dict) else {}), "name": name})
+        except ValidationError as e:
+            why = "; ".join(f"{'.'.join(str(x) for x in p['loc']) or 'profile'}: {p['msg']}" for p in e.errors())
+            raise UnusableProfile(f"Profile '{name}' in {self.path} is not usable: {why}.", hint=_STORE_HINT) from None
 
     def list(self) -> list[Profile]:
-        raw = self._load_raw()
-        return [Profile(name=n, **p) for n, p in sorted(raw["profiles"].items())]
+        return [self._profile(n, p) for n, p in sorted(self._load_raw()["profiles"].items())]
 
     def default_name(self) -> str | None:
-        return self._load_raw().get("default")
+        return self._load_raw()["default"]
 
     def get(self, name: str) -> Profile:
         raw = self._load_raw()
@@ -118,31 +134,43 @@ class ProfileStore:
             raise ConfigError(f"No profile named '{name}'.",
                               hint=f"Existing profiles: {existing}. (`vmdeploy access remove` deletes the deploy "
                                    "account's profile; use an administrator profile then.)")
-        return Profile(name=name, **raw["profiles"][name])
+        return self._profile(name, raw["profiles"][name])
+
+    def servers(self) -> dict[str, str]:
+        """Every profile's name and the server it is for, also of one that this version cannot use."""
+        return {n: str(p.get("host") or "?") if isinstance(p, dict) else "?"
+                for n, p in sorted(self._load_raw()["profiles"].items())}
 
     def save(self, profile: Profile, make_default: bool = False) -> None:
-        raw = self._load_raw()
-        raw["profiles"][profile.name] = profile.model_dump(mode="json", exclude={"name"}, exclude_none=True)
-        if make_default or not raw.get("default"):
-            raw["default"] = profile.name
-        self._write(raw)
+        """The first profile becomes the default; after that only one that is chosen (`make_default`, set_default)."""
+        with localstate.changing(self.path):
+            raw = self._load_raw()
+            raw["profiles"][profile.name] = profile.model_dump(mode="json", exclude={"name"}, exclude_none=True)
+            if make_default or (not raw["default"] and len(raw["profiles"]) == 1):
+                raw["default"] = profile.name
+            self._write(raw)
 
-    def remove(self, name: str) -> None:
-        raw = self._load_raw()
-        if raw["profiles"].pop(name, None) is None:
-            raise ConfigError(f"No profile named '{name}'.")
-        if raw.get("default") == name:
-            raw["default"] = next(iter(raw["profiles"]), None)
-        self._write(raw)
+    def remove(self, name: str) -> bool:
+        """Delete a profile. Returns whether it was the default: then there is none until one is chosen, because
+        commands that name no profile must not go to another server by themselves."""
+        with localstate.changing(self.path):
+            raw = self._load_raw()
+            if name not in raw["profiles"]:
+                raise ConfigError(f"No profile named '{name}'.")
+            del raw["profiles"][name]
+            was_default = raw["default"] == name
+            if was_default:
+                raw["default"] = None
+            self._write(raw)
+        return was_default
 
     def set_default(self, name: str) -> None:
-        raw = self._load_raw()
-        if name not in raw["profiles"]:
-            raise ConfigError(f"No profile named '{name}'.")
-        raw["default"] = name
-        self._write(raw)
+        with localstate.changing(self.path):
+            raw = self._load_raw()
+            if name not in raw["profiles"]:
+                raise ConfigError(f"No profile named '{name}'.")
+            raw["default"] = name
+            self._write(raw)
 
     def _write(self, raw: dict) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
-        tmp.replace(self.path)
+        localstate.write(self.path, yaml.safe_dump(raw, sort_keys=False))

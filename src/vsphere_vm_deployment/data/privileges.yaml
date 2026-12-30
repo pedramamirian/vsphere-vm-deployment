@@ -6,12 +6,11 @@
 access_admin:
   - Authorization.ModifyRoles
   - Authorization.ModifyPermissions
-  - Host.Local.ManageUserGroups            # standalone ESXi only: create / delete the local deploy user
+  - Host.Local.ManageUserGroups            # standalone ESXi only: create the local deploy user
 
 # Only when `access setup` creates a folder for the account (checked then, never part of the deploy role).
 access_admin_folder:   # on the datacenter's VM folder
   - Folder.Create
-  - Folder.Delete
 # Only for `vmdeploy access audit` (read-only report; checked never, used if available).
 access_audit:
   - Datastore.Browse                       # look for VM files on datastores that no VM uses

@@ -65,8 +65,8 @@ without a manifest.
 | `hosts_matching: "<pattern>"` | hosts whose name matches a shell-style pattern (`esx-east-*`) |
 | `resource_pool: <path>` | a resource pool. Required where hosts are hidden (hosted VMware clouds) |
 
-Each target can carry its own `datastore`, `count`, `networks` or `resource_pool`. Anything not given is taken
-from the shared settings.
+Each target can carry its own `datastore`, `count`, `resource_pool` or `ovf.properties`. Anything not given is taken
+from the shared settings; networks are always shared.
 
 ### Distribution
 
@@ -132,10 +132,12 @@ name that already exists in the inventory is handled by `name_conflict` (section
 | `dhcp` | DHCP; with guest settings on, the guest identifies itself by NIC 1's MAC address (`guest.dhcp_identifier`) |
 | `static` with `range: 192.0.2.50-192.0.2.69` | a pool, handed out in VM order: addresses in use (as vCenter sees them), the gateway and the DNS servers are skipped, so an address in use does not cost a VM. Prefix, gateway and DNS are shared |
 | `static` with `list: [...]` | exactly one address per VM, in VM order (addresses planned per VM, e.g. in DNS): one in use fails that VM's check |
-| `static` with `list:` | exactly one address per VM, in VM order |
 
-Each address goes through the existing conflict check (running VMs and ESXi hosts). An address that is taken is
-**not** silently replaced by the next free one. The target fails its check, and the review says why. Addresses are
+Each address goes through the existing conflict check (running VMs and ESXi hosts). A listed address that is taken is
+**not** silently replaced by the next free one: its VM fails its check, and the review says why. A range skips the
+addresses in use, and the review lists what it skipped. If the addresses in use cannot be read, or not all of them, no
+static address is used: those VMs fail their check. `dns` and `search` also apply with `dhcp`, in addition to what the
+DHCP server gives (cloud-init only). Addresses are
 only applied through cloud-init (images that support it) or OVF properties (appliances). For an ISO install the
 address is the installer's job, so the address settings are not offered.
 
@@ -165,7 +167,7 @@ batch:
   start: 1                        # first {n}
   name_conflict: skip             # skip | next-free | replace. Default skip.
                                   #   next-free: take the next unused number
-                                  #   replace: as --replace (only VMs this tool deployed, with --yes)
+                                  #   replace: as --replace (only VMs this tool deployed, in the target folder)
   hostname: "{name}"              # pattern, a fixed name, or `skip` (default {name}, when guest settings are on)
   distribution: per_host          # per_host | total
   count: 1                        # VMs per host (per_host) or in total (total)
@@ -292,7 +294,7 @@ changed.
   - on a single ESXi host, every datastore is the host's own, so the first copy serves every VM.
 
   The copies are made one after another, before any VM is built. A failed copy fails only the VMs that needed
-  it.
+  it. A file that is at its place then is named and stays: another deployment can have put it there.
 
 ### Live view
 
@@ -323,9 +325,30 @@ today. Examples: an unknown port group name, or an invalid pattern.
 ### While the VMs are being built
 
 - **Each VM is separate.** A failure ends only that VM's build, and the other VMs carry on.
-- **A VM that failed half-way is deleted** (the import's leftovers too), without asking. A question mid-run would
-  stop every other row. With `keep_failed: true` (or `--keep-failed`) it is left in place for troubleshooting, and
-  the summary lists it.
+- **A VM that failed half-way is deleted**, without asking. A question mid-run would stop every other row. If it
+  cannot be deleted, it stays, and the summary and the results file say so (`cleanup_failed`). With
+  `keep_failed: true` (or `--keep-failed`) it is left in place for troubleshooting, and the summary lists it.
+- **An import whose upload breaks off is given up**, also with `keep_failed`: its disks are not complete. The server should
+  then remove the VM. If the VM is still there after a minute, vmdeploy tries to delete it (by its ID), and if that fails, it
+  stays and is reported as above. The server can leave the VM's folder on the datastore, with what was uploaded so far.
+  vmdeploy looks for it once and never deletes it. vSphere deletes a folder by its path, with everything in it, and once
+  this one is gone (the server removed it after all, or somebody did by hand), another VM can have that path. Looking again
+  right before a deletion makes that less likely, not impossible, and a folder that is seen need not be the import's any
+  more. So somebody deletes it who has checked that no VM uses it. The results file names a folder that is still there, or
+  that could not be looked for (`datastore_folder`: its `path`, if known, and the `outcome` `left` or `unknown`). The summary
+  does too, unless the VM itself is still there: then it says only that, as deleting the VM deletes its files. When a VM or its
+  folder is, or may be, still there, `recovery` is never `recoverable`.
+- **An ISO whose upload breaks off fails every VM of the batch**, as it is uploaded once for all of them. vmdeploy deletes what
+  the server keeps of it, and tries again for up to a minute while the host holds the file. It is the only thing that vmdeploy
+  deletes by its path without being asked. The reason not to do that with the folder above holds here too, but much less: a
+  folder has the name of its VM, which another VM can get, while the temporary name of an upload has 128 random bits. They do not
+  prove whose file it is. So vmdeploy looks before each try, and stops when the file is larger than what was uploaded, has become
+  smaller, or cannot be looked for. Another file that passes this would be deleted; that risk is accepted. What is left, or may
+  be, is in each VM's `error` (after Ctrl+C no VM has one, and it is on the screen).
+  An upload also replaces a file of its name, so the temporary name is not one that the folder already has, either. The server
+  could reserve the name first, with a new folder for each upload or a small file that is copied there. That
+  takes more calls that can fail, for every upload, and puts something more on the datastore (that folder, or the small file to
+  copy), only to rule out that two runs draw the same 128 bits at the same moment.
 - A VM that was fully built before a later step failed (IP wait, snapshot) is kept, as today, and reported as
   "built, with a problem".
 - `on_failure: stop` (or `--stop-on-failure`): after the first failure no new VM is started; VMs already being
@@ -337,8 +360,15 @@ today. Examples: an unknown port group name, or an invalid pattern.
 
 1. First Ctrl+C: no new VMs are started. Interactive runs ask: **let the running ones finish**, or **stop them and
    clean up**. `--yes` runs stop them and clean up.
-2. A second Ctrl+C stops and cleans up immediately.
-3. The summary is printed either way, with the ones that were never started marked "not started".
+2. A second Ctrl+C stops and cleans up immediately, and so does the end of the input at that question.
+3. Cleaning up is not always deleting. A VM that is complete, and only waits for its address for example, is kept. A
+   half-built one is treated like one that failed half-way, and an import that is stopped like one that breaks off
+   (both above): what cannot be deleted stays and is reported. A VM whose creation was already asked for is looked up
+   first (its task, its import lease, or its Notes), so that it is not missed. One that is found only by its Notes, because
+   its import was still being set up, is treated like any half-built VM: `keep_failed` keeps it. If the server cannot
+   say whether it exists, the VM is reported and marked `unconfirmed`.
+4. The summary is printed either way, with the ones that were never started marked "not started". It and the results
+   file say which VMs are still there, and which folder of an import that was stopped is, or may be.
 
 ## 9. Results
 
@@ -377,14 +407,34 @@ are matched by the name their pattern gives (`pattern_name`), before name clashe
 `name_conflict: next-free` named web-01-2 is retried as web-01. A batch started in the same second as another
 writes `batch-<date>-<time>-2.json` rather than over it.
 
+The file is created after the review, before the first change, and replaced as a whole (a temporary file, then a rename)
+when a VM starts (`building`), when its ID is known, when it ends, and when the VM it replaces is about to be deleted. Its
+`finished` stays empty until the end. A file without that entry is not taken for finished either: every version that writes
+these files writes it. A save that fails is logged and tried again later; the last one falls back to a new
+file. A run that is killed therefore leaves what it knew: not a VM whose creation the server had not confirmed yet. A
+`building` VM is retried only when no VM of its name is there, and never next to it under another name.
+
+A results file is input like any other: it can be damaged, edited, or another person's. `results.read` takes it as a whole
+or refuses it, before signing in: known statuses, IDs, addresses and times of the right form, no ID twice. `retry_of` counts
+only as a file name, looked up beside the file that names it and in the log folder, and the runs must belong together (same
+server, the recorded `retry_of_id`, no loop). The manifest it names counts as confirmed only while it has the recorded
+`manifest_sha256` (of the bytes that were parsed): otherwise the review says so, and `--yes` stops unless the manifest is
+given with `-f`. A manifest or image on another computer (a UNC path, on Windows) is not even looked for: that would sign in
+there. The file is not signed, so all this finds mistakes and stale input, not whoever can rewrite the file itself. With
+`distribution: total` the VMs go to the hosts recorded for them (`n` and `host`, back to the first run). A retry goes only to the server of the run it retries, and a file without an
+end needs a person to confirm that the run is over (not `--yes`).
+
 ### Deleting a batch: `vmdeploy destroy --batch`
 
 `vmdeploy destroy --batch <file> [--batch <retry file> ...]` deletes every VM the results files list as deployed
 (or failed and kept, or failed and not deleted because the clean-up failed too), after one sign-in, one list and
-one confirmation. VMs are found in one read per datacenter:
-by their id when the file was written on the same vCenter (its instance UUID, also readable from an older file's
-console links), so a VM renamed since is still found; otherwise by name. Only VMs whose Notes carry the vmdeploy
-marker are deleted; VMs already gone are skipped. Deletions run one after another; a failure does not stop the
+one confirmation. The file names the server its VM IDs belong to: vCenter's instance UUID (also readable from an older
+file's console links), or an ESXi host's hardware UUID. On any other server, or when either side is not known, nothing is
+deleted and there is no option to override that: another server can have VMs of the same names, with the marker too.
+VMs are found by their ID in one read per datacenter, so a VM renamed since is still found, and never by name: a row
+without an ID is listed with the `vmdeploy destroy` command for it. Each VM is read again right before it is deleted
+(same name, folder, instance UUID and marker as in the confirmed list). Only VMs whose Notes carry the vmdeploy
+marker and name the file's `batch_id` are deleted (neither names one: a batch of 0.2.0); VMs already gone are skipped. Deletions run one after another; a failure does not stop the
 others (exit code 4 when some were not deleted). Added after the first real-vCenter run, where cleaning up six
 VMs took six sign-ins.
 
@@ -410,7 +460,11 @@ VMs took six sign-ins.
 - **One session per builder.** pyVmomi connections are not safe to share between threads. Each builder gets its own
   session, cloned from the signed-in one with vSphere's clone-ticket mechanism (`AcquireCloneTicket` /
   `CloneSession`). It works for password and federated sign-in alike, no password is passed around, and every
-  session uses the same pinned certificate through `trust.pinned_context`. Sessions are logged out at the end.
+  session uses the same pinned certificate through `trust.pinned_context`. Sessions are logged out at the end. The
+  objects read while planning (folders, pools, hosts, datastores) belong to the session that read them, so each builder
+  takes its plan over to its own (`connection.bound_to`): its VM, the import and the upload are then one session's. It
+  signs in once it has its upload slot, so that its session does not wait idle, and the shared session, which the builders
+  no longer use, is kept alive while they work.
 - **Threads, not processes**: the work is waiting on vCenter and on the network. Semaphores enforce
   `parallel.vms`, `parallel.uploads` and `parallel.per_host`. A VM gives its build and host slots back once it only
   waits for its guest's address (first real run: four VMs doing nothing but waiting kept the next ones queued),
@@ -468,5 +522,7 @@ VMs took six sign-ins.
 4. **Existing VM names** (`name_conflict: skip`, the default): the review lists each clash with where the existing
    VM is (folder and host), before anything changes. Interactively the user then deploys the others or changes
    the name pattern; `--yes` skips those targets. The summary lists them again.
-5. **A static address already in use** fails that target. It is not moved to the next free address. The review
-   shows the clash and what holds the address, and the summary lists it again so it can be fixed afterwards.
+5. **A listed static address already in use** fails that VM. It is not moved to the next free address (a range is a pool:
+   it skips addresses in use, section 4). The review
+   shows the clash and what holds the address, and the summary lists it again so it can be fixed afterwards. So does
+   an address that could not be checked because the server did not say, or not completely, which ones are in use.

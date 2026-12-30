@@ -12,6 +12,7 @@ VirtualHardwareSection.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import tarfile
 import xml.etree.ElementTree as ET  # noqa: S405 - descriptor parsed with defusing below
@@ -20,9 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
+from . import limits
 from .errors import ChecksumMismatch, ImageError
 
 CHUNK = 1024 * 1024
+MAX_MEMBERS = 5000  # files in an OVA: a descriptor, an .mf, a certificate and its disks
 
 
 def _ln(tag: str) -> str:
@@ -64,7 +67,9 @@ def to_bytes(value: str | int | None, units: str | None) -> int:
         return n
     m = _UNIT_RE.search(units)
     if m:
-        return n * (2 ** int(m.group(1)))
+        if (power := int(m.group(1))) > 80:  # 2^80 bytes: far beyond any disk or memory
+            raise ValueError(f"unit {units[:40]!r}")
+        return n * (2 ** power)
     u = units.lower()
     for word, mult in (("kilo", 2**10), ("mega", 2**20), ("giga", 2**30), ("tera", 2**40)):
         if word in u:
@@ -269,10 +274,23 @@ def _defused_fromstring(text: str) -> ET.Element:
 
 
 def parse_descriptor(text: str) -> OvfInfo:
+    """The descriptor's content. ImageError when it is not one, or has a number that cannot be read (also in the sizes
+    that are worked out later, for the deployment option that is chosen)."""
     try:
-        root = _defused_fromstring(text)
+        info = _parse(text)
+        for option in [None, *(o.id for o in info.deployment_options)]:
+            info.hardware(option)
     except ET.ParseError as e:
         raise ImageError(f"The OVF descriptor is not valid XML: {e}") from e
+    except ValueError as e:
+        raise ImageError(f"The OVF descriptor has a value that vmdeploy cannot read: {e}.",
+                         hint="A disk, CPU or memory size has to be a whole number. Ask the package's publisher, or "
+                              "import it with the vSphere Client.") from e
+    return info
+
+
+def _parse(text: str) -> OvfInfo:
+    root = _defused_fromstring(text)
     if _ln(root.tag) != "Envelope":
         raise ImageError("Not an OVF descriptor (root element is not <Envelope>).")
     info = OvfInfo()
@@ -351,6 +369,20 @@ def parse_descriptor(text: str) -> OvfInfo:
 
 
 # --------------------------------------------------------------------------------------- package access
+def _as_text(name: str, read: Callable[[], bytes]) -> str:
+    try:
+        return read().decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ImageError(f"{name} is not UTF-8 text, so it is not a usable part of an OVF package.") from e
+    except (limits.TooLarge, tarfile.TarError, EOFError) as e:
+        raise ImageError(f"{name} cannot be read: {e}.", hint="Download the package again.") from e
+
+
+def read_descriptor(path: Path) -> str:
+    """The text of an .ovf descriptor or an .mf next to it."""
+    return _as_text(path.name, lambda: limits.read_file(path, limits.DESCRIPTOR))
+
+
 class OvfPackage:
     """An .ova (tar archive) or an .ovf file with its referenced files next to it."""
 
@@ -361,27 +393,34 @@ class OvfPackage:
             self.kind = "ova"
             try:
                 self._tar = tarfile.open(self.path, "r:")  # noqa: SIM115 - kept open for streaming members
-            except tarfile.TarError as e:
+                members = list(itertools.islice(self._tar, MAX_MEMBERS + 1))
+            except (tarfile.TarError, ValueError, EOFError) as e:
                 raise ImageError(f"{self.path.name} is not a valid OVA (tar) archive: {e}") from e
-            self._members = {m.name: m for m in self._tar.getmembers() if m.isfile()}
+            if len(members) > MAX_MEMBERS:
+                raise ImageError(f"{self.path.name} is not an OVA: it has more than {MAX_MEMBERS} files.")
+            self._members = {m.name: m for m in members if m.isfile()}
             ovfs = [n for n in self._members if n.lower().endswith(".ovf")]
             if not ovfs:
                 raise ImageError(f"{self.path.name} does not contain an .ovf descriptor.")
             self.descriptor_name = ovfs[0]
-            self.descriptor = self._tar.extractfile(self._members[self.descriptor_name]).read().decode("utf-8-sig")
+            self.descriptor = self._member_text(self.descriptor_name)
             mfs = [n for n in self._members if n.lower().endswith(".mf")]
-            self.manifest_text = self._tar.extractfile(self._members[mfs[0]]).read().decode("utf-8-sig") if mfs else None
+            self.manifest_text = self._member_text(mfs[0]) if mfs else None
         elif suffix == ".ovf":
             self.kind = "ovf"
             self._tar = None
             self.descriptor_name = self.path.name
-            self.descriptor = self.path.read_text(encoding="utf-8-sig")
+            self.descriptor = read_descriptor(self.path)
             mf = self.path.with_suffix(".mf")
-            self.manifest_text = mf.read_text(encoding="utf-8-sig") if mf.exists() else None
+            self.manifest_text = read_descriptor(mf) if mf.exists() else None
             self._members = {}
         else:
             raise ImageError(f"{self.path.name}: expected an .ova or .ovf file.")
         self.info = parse_descriptor(self.descriptor)
+
+    def _member_text(self, name: str) -> str:
+        with self._tar.extractfile(self._members[name]) as f:
+            return _as_text(name, lambda: limits.read_all(f, limits.DESCRIPTOR))
 
     def close(self) -> None:
         if self._tar:
@@ -392,7 +431,16 @@ class OvfPackage:
         if self.kind == "ova":
             m = self._find(name)
             return m.size
-        return (self.path.parent / name).stat().st_size
+        return self._beside(name).stat().st_size
+
+    def _beside(self, name: str) -> Path:
+        """A referenced file next to an .ovf (or in a folder below it); never one anywhere else."""
+        p = (self.path.parent / name).resolve()
+        if self.path.parent.resolve() not in p.parents:
+            raise ImageError(f"OVF references a file outside its folder: {name}")
+        if not p.is_file():
+            raise ImageError(f"{self.path.name} references '{name}', which is missing from its folder.")
+        return p
 
     def _find(self, name: str) -> tarfile.TarInfo:
         if name in self._members:
@@ -409,10 +457,12 @@ class OvfPackage:
             if f is None:
                 raise ImageError(f"Cannot read '{name}' from {self.path.name}.")
             return f
-        p = (self.path.parent / name).resolve()
-        if self.path.parent.resolve() not in p.parents:
-            raise ImageError(f"OVF references a file outside its folder: {name}")
-        return open(p, "rb")  # noqa: SIM115
+        return open(self._beside(name), "rb")  # noqa: SIM115
+
+    def check_files(self) -> None:
+        """Is every file here that the descriptor refers to? Known before anything is created on the server."""
+        for name in self.info.files:
+            self.member_size(name)
 
     def total_disk_bytes(self) -> int:
         return sum(self.member_size(d.file_href) for d in self.info.disks if d.file_href)
@@ -426,6 +476,15 @@ class OvfPackage:
             if m:
                 out[m.group(2)] = (m.group(1).lower(), m.group(3).lower())
         return out
+
+    def unlisted(self) -> list[str]:
+        """The descriptor and the files it refers to that the .mf gives no checksum for (all of them without one).
+        A file may be listed by its name alone, as for the upload, but only when no other file has that name."""
+        entries = self.manifest_entries()
+        names = list(dict.fromkeys([self.descriptor_name, *self.info.files]))
+        short = [n.rsplit("/", 1)[-1] for n in names]
+        return [n for n, s in zip(names, short, strict=True)
+                if n not in entries and not (s in entries and short.count(s) == 1)]
 
     def verify_manifest(self, progress: Callable[[int], None] | None = None) -> int:
         """Check every file listed in the .mf against its digest. Returns the number of files verified."""

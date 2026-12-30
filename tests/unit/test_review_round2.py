@@ -214,9 +214,9 @@ def test_trust_add_vcenter_ca_saves_only_a_bundle_that_validates_the_server_by_i
     store = trust.TrustStore(tmp_path / "t.json")
     with pytest.raises(TrustError, match="Nothing was saved"):
         trust.TrustManager(store=store).trust_vcenter_ca("vc.example.com")
-    assert store.ca_bundle() is None and checked[-1] is False  # checked without the OS trust store
+    assert store.ca_for("vc.example.com:443") is None and checked[-1] is False  # checked without the OS trust store
     bundle_ok["value"] = True
-    assert trust.TrustManager(store=store).trust_vcenter_ca("vc.example.com") == 1 and store.ca_bundle()
+    assert trust.TrustManager(store=store).trust_vcenter_ca("vc.example.com") == 1 and store.ca_for("vc.example.com:443")
 
 
 # ------------------------------------------------------------------------------------------ key provider backup
@@ -349,11 +349,11 @@ def test_an_iso_copy_left_by_a_deleted_vm_is_deleted_in_that_vms_datacenter(monk
     from vsphere_vm_deployment import cli, inventory, isocopies
 
     calls = []
-    monkeypatch.setattr(isocopies, "iso_users", lambda conn: {})
+    monkeypatch.setattr(isocopies, "iso_usage", lambda conn: isocopies.Usage())
     monkeypatch.setattr(inventory, "discover", lambda conn: "inv")
     monkeypatch.setattr(isocopies, "delete", lambda conn, inv, full, dc=None: calls.append((full, dc)))
     p = NS(record=lambda *a: None)
-    cli._offer_iso_cleanup(None, p, [("Site-B", "[vsanDatastore] vmdeploy-iso/a.iso")], True)
+    cli._offer_iso_cleanup(NS(is_vcenter=True), p, [("Site-B", "[vsanDatastore] vmdeploy-iso/a.iso")], True)
     assert calls == [("[vsanDatastore] vmdeploy-iso/a.iso", "Site-B")]
 
 
@@ -405,10 +405,12 @@ def test_the_review_shows_names_as_text_and_where_an_iso_copy_goes(monkeypatch):
               iso_copy_from="[local9] iso/x.iso", iso_copy_via_pc=False, iso_found_on_datastore=False,
               iso_datastore_path="[ds1] vmdeploy-iso/x.iso", deployment_option=None, hardware_version="vmx-21",
               compat_upgrade=False, guest=None, ovf_properties={}, power_on=True, wait_for_ip=False,
-              snapshot=False, replace_vm=object(), notes=[], warnings=[], blockers=[])
+              snapshot=False, replace_vm=NS(where="folder /Lab, host h1, ID vm-1"), notes=[], warnings=[],
+              blockers=[])
     fake = NS(plan=plan, image=NS(display="[local9] iso/x.iso", format="iso", is_iso=True),
               _target_label=lambda: "host h1", appliance=None, pkg=None, m=NS(guest=NS()),
-              p=NS(section=lambda title: contextlib.nullcontext(), interactive=False))
+              p=NS(section=lambda title: contextlib.nullcontext(), interactive=False,
+                   require_consent=lambda action: None))
     assert d.Deployment._review_plan(fake) is True
     out = " ".join(buf.getvalue().split())
     assert "existing VM '[prod] db' will be DELETED first" in out
@@ -441,8 +443,8 @@ def test_the_upload_summary_names_disks_the_package_manifest_does_not_list(monke
                                   NS(importKey="k2", url="https://esx01.example.com/nfc/1/disk2.vmdk")]),
                HttpNfcLeaseProgress=lambda n: None, HttpNfcLeaseComplete=lambda: None)
     files = [NS(deviceId="k1", path="disk1.vmdk", create=False), NS(deviceId="k2", path="disk2.vmdk", create=False)]
-    fake = NS(view=view, conn=NS(session_cookie="c"), pkg=pkg, o=NS(profile=NS(host="vc", port=443)),
-              trust=NS(vouch=lambda host, port, thumb: "decision"))
+    fake = NS(view=view, conn=NS(session_cookie="c", is_vcenter=True), pkg=pkg, o=NS(profile=NS(host="vc", port=443)),
+              trust=NS(vouch=lambda host, port, thumb, **k: "decision"))
     d.Deployment._upload_disks(fake, lease, files)
     assert len(sent) == 2 and done["status"] == "warn"
     assert "except disk2.vmdk (not listed in it)" in done["detail"]

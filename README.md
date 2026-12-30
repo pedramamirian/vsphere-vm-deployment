@@ -8,7 +8,7 @@ the tool signs in, reads your environment, asks only for what it cannot work out
 plan, and then deploys with live progress bars.
 
 ```
-╭─ vsphere-vm-deployment 0.2.0 ─────────────────────────────────────────────────────────────╮
+╭─ vsphere-vm-deployment 0.3.0 ─────────────────────────────────────────────────────────────╮
 │ ✔  Connect and sign in        VMware vCenter Server 8.0.3 as svc-deploy@vsphere.local      │
 │ ✔  Discover inventory          Lab: 3 host(s), 4 datastore(s), 6 network(s)                │
 │ ✔  Acquire and verify image    Ubuntu 24.04 LTS (noble) build 20261001  [OVA]              │
@@ -27,16 +27,17 @@ plan, and then deploys with live progress bars.
 ╰────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-> **Status: alpha, in active development (0.2.0).** New in 0.2.0:
-> [deploying several VMs at once](#deploying-several-vms-at-once-batch), with one review for the whole batch,
-> retries of the VMs that failed and deleting a whole batch again. Every release is listed in the
-> [changelog](CHANGELOG.md), and what is planned next in [Known limitations and roadmap](#known-limitations-and-roadmap).
+> **Status: alpha, in active development. This is 0.3.0, which is not released yet.** It is stricter than 0.2.0 about what
+> it deletes, replaces and trusts, so scripts may need a change: see
+> [Behavior changes in 0.3.0](#behavior-changes-in-030). Every release is listed in the [changelog](CHANGELOG.md), and
+> what is planned next in [Known limitations and roadmap](#known-limitations-and-roadmap).
 >
-> Tested against real vCenter Server 8.0.3 and ESXi 8.0.3 environments (through vCenter and directly to a
-> host), and covered end to end by automated tests against VMware's `vcsim` simulator, including the vSphere
-> 9.0 API. A few features are so far tested with the simulator only (see
-> [Known limitations](#known-limitations-and-roadmap)). Please report anything that does not work in your
-> environment ([Reporting problems](#reporting-problems)).
+> 0.2.0 was tested against real vCenter Server 8.0.3 and ESXi 8.0.3 environments (through vCenter and directly to a
+> host). **0.3.0 has not been tested on a real server yet**: see its [testing status](docs/testing.md#status-of-030). The
+> automated end-to-end tests use VMware's `vcsim` simulator. With earlier versions they also ran as vSphere 9.0; with 0.3.0
+> they have run only as vSphere 8.0.3 so far. A few features are so far tested with the simulator only (see
+> [Known limitations](#known-limitations-and-roadmap)). Please report anything that does not work in your environment
+> ([Reporting problems](#reporting-problems)).
 
 **New here?** Read the [requirements](#before-you-start-requirements-and-licensing) just below,
 [install the tool](#install), then follow [Your first deployment, step by step](#your-first-deployment-step-by-step).
@@ -49,7 +50,8 @@ task and command on one page. Every command is explained with examples in the [C
 1. [Before you start: requirements and licensing](#before-you-start-requirements-and-licensing), and
    [what is and isn't supported](#what-is-and-isnt-supported)
 2. [What it does](#what-it-does)
-3. [Install](#install), [update or uninstall](#update-or-uninstall)
+3. [Install](#install), [update or uninstall](#update-or-uninstall), and
+   [behavior changes in 0.3.0](#behavior-changes-in-030)
 4. [Quick reference](#quick-reference)
 5. [Your first deployment, step by step](#your-first-deployment-step-by-step)
 6. [Command reference](#command-reference)
@@ -70,11 +72,11 @@ task and command on one page. Every command is explained with examples in the [C
 | Requirement | Details |
 |---|---|
 | **A licensed vSphere: vCenter Server, or an ESXi host with a paid, VMUG Advantage or evaluation licence** | **Free ESXi is not supported.** The free "vSphere Hypervisor" licence, including Broadcom's free ESXi 8.0 Update 3e release (2025), makes the vSphere API read-only, so no API-based tool, including this one, can create VMs with it. The tool detects the free licence when connecting directly to ESXi and stops with an explanation (exit code 3). There is no free edition of ESXi 9. |
-| **vSphere 8.x or 9.x** | vCenter Server and ESXi 8.0 and 9.x are supported; older versions are not. Tested in a real environment: vCenter Server 8.0.3 with ESXi 8.0.3 hosts, deploying through vCenter and directly to a host. vSphere 9 is covered by automated tests against a simulator reporting the 9.0 API, not yet by a real environment ([testing status](docs/testing.md)). |
+| **vSphere 8.x or 9.x** | vCenter Server and ESXi 8.0 and 9.x are supported; older versions are not. Tested in a real environment, with 0.2.0: vCenter Server 8.0.3 with ESXi 8.0.3 hosts, deploying through vCenter and directly to a host. vSphere 9 has not been tested in a real environment: earlier versions were tested against a simulator reporting the 9.0 API, 0.3.0 not yet ([testing status](docs/testing.md#status-of-030)). |
 | **Python 3.11 or newer (64-bit)** | On Windows, macOS or Linux. Supported: 3.11 to 3.15; the CI workflow tests each version on all three systems. See [Software to install first](#software-to-install-first). |
 | **Network access on TCP 443** | To vCenter **and to the ESXi hosts**: during an OVA import, disk data is uploaded straight to the ESXi host that will run the VM, not through vCenter. |
 | **Free disk space on your computer for OVA/OVF images** | **Every OVA or OVF passes through your computer, even one already on a datastore** (a vSphere limitation, [explained below](#why-an-ova-on-a-datastore-passes-through-your-computer)). Allow the size of the `.ova` file (plus 1 GB) in the cache folder; the tool checks before it starts and stops with an explanation if there is not enough. ISOs on a datastore never pass through your computer. |
-| **An account with the right privileges** | An administrator, or better a dedicated least-privilege account: `vmdeploy access setup` creates one for you (see [docs/least-privilege.md](docs/least-privilege.md)). `vmdeploy doctor` checks your account. |
+| **An account with the right privileges** | An administrator, or better a dedicated least-privilege account: `vmdeploy access setup` sets one up for you (see [docs/least-privilege.md](docs/least-privilege.md)). `vmdeploy doctor` checks your account. |
 | **For Windows 11 (or any VM with a virtual TPM)** | vCenter with a key provider, and the VM's host in a vSphere cluster (one host and no DRS/HA is enough). An ESXi host without vCenter cannot run Windows 11 with a TPM. See [Virtual TPM: where it works](#virtual-tpm-where-it-works). |
 | **For the `ubuntu-lts` presets** | Internet access to `cloud-images.ubuntu.com` (directly or through `HTTPS_PROXY`). |
 
@@ -92,8 +94,10 @@ task and command on one page. Every command is explained with examples in the [C
 | **Sign-in** | vCenter SSO, local ESXi and Active Directory accounts; federated SSO through OAuth (ADFS, Entra ID, Okta, PingFederate) | Browser-based (authorization code) sign-in; Windows integrated sign-in (SSPI) |
 | **Your computer** | Windows 10 and 11, macOS 13 or newer, Linux; Python 3.11 to 3.15 ([details](#supported-platforms)) | |
 
-Tested in a real environment against vCenter Server 8.0.3 and ESXi 8.0.3. DRS clusters, distributed switches,
-vSphere 9 and federated sign-in are so far covered by the simulator tests only ([testing status](docs/testing.md)).
+Tested in a real environment, with 0.2.0, against vCenter Server 8.0.3 and ESXi 8.0.3. So far covered by automated tests
+only: DRS clusters, distributed switches and vSphere 9 (with the simulator, vSphere 9 not yet with 0.3.0), and federated
+sign-in (with a simulated identity provider).
+[0.3.0 has not been tested in a real environment yet](docs/testing.md#status-of-030).
 [Known limitations and roadmap](#known-limitations-and-roadmap) has the details.
 
 ---
@@ -124,7 +128,7 @@ vSphere 9 and federated sign-in are so far covered by the simulator tests only (
     is used only after its **full SHA-256** matches your image (it is read once; nothing is stored). A name
     and size are never trusted, because another account with file rights on that datastore could have put
     a different file there; a copy that does not match is left alone and yours is uploaded under a new name
-    (`name-2.iso`, ...). Nothing in `vmdeploy-iso/` is ever overwritten
+    (`name-2.iso`, ...). Nothing in `vmdeploy-iso/` is overwritten: until it is complete, an upload has a random name
 - **Integrity checks everywhere.** SHA-256 checks on downloads (vendor-published or yours), verification of
   every file listed in an OVA's manifest before upload, and a second check of the bytes actually sent.
 - **VM compatibility you control.** Keep the image's virtual hardware version, follow your administrator's
@@ -146,7 +150,9 @@ vSphere 9 and federated sign-in are so far covered by the simulator tests only (
   attached) and offers to read it through your computer and upload it instead (`image.fallback_via_pc`).
 - **Licence agreements** embedded in an OVA are shown and must be accepted.
 - **Safe placement.** Lets DRS choose, or you pin a host. Only datastores and networks the host can actually
-  use are offered. Over-commitment of CPU, memory or storage produces **warnings that never block you**.
+  use are offered. Over-commitment of CPU, memory or storage produces **warnings that do not block you**, with two
+  exceptions: `--replace` stops when the new VM would not fit even without the old one, and a batch leaves out a VM that
+  does not fit on its datastore.
 - **First-boot setup (cloud-init)** for images that support it: hostname, admin user, SSH key and/or
   password (hashed locally, never sent in clear text), static IP or DHCP, DNS, timezone, NTP.
 - **Static IP checks.** Addresses, prefixes, gateways and DNS servers are validated as you type (and in
@@ -156,13 +162,15 @@ vSphere 9 and federated sign-in are so far covered by the simulator tests only (
   than the other VMs on that network, is a warning. Devices without VMware Tools cannot be seen by this check.
 - **Plan before change.** Nothing is created until you have reviewed the plan and confirmed it.
 - **Clean failure.** A failed or cancelled deployment removes the half-built VM (you are asked first when
-  interactive). Sessions are always logged out.
+  interactive, unless its disks were still being uploaded) and an ISO that was only partly uploaded. It says what is
+  still there, such as the folder of a VM whose upload broke off. Sessions are always logged out.
 - **Certificates handled properly.** Choose *trust once*, *trust always*, *trust vCenter's root CA*, or
-  *decline*. Changed certificates trigger a warning. Validation is never switched off.
+  *decline*. If a certificate you chose to remember changes, every command stops until you have replaced it yourself.
+  Validation is never switched off.
 - **Any sign-in method.** Local and `vsphere.local` accounts, Active Directory (LDAP/IWA identity sources),
   and federated SSO (ADFS, Entra ID, Okta, PingFederate). Passwords can live in the OS keychain
   (Windows Credential Manager, macOS Keychain, the Linux Secret Service) or be asked for every time.
-- **Least-privilege accounts made easy.** `vmdeploy access setup` creates a deploy-only account so
+- **Least-privilege accounts made easy.** `vmdeploy access setup` sets up a deploy-only account so
   day-to-day deployments never use administrator credentials.
 - **Multiple vCenters / hosts** through named connection profiles.
 - **Automation friendly.** Use `--yes` with a manifest for unattended runs, `--json` for machine-readable
@@ -178,8 +186,8 @@ vSphere 9 and federated sign-in are so far covered by the simulator tests only (
 | **macOS** | 13 Ventura or newer | Apple Silicon, Intel | Terminal, iTerm2 or VS Code. Use a python.org or Homebrew Python, not the system `/usr/bin/python3` stub. |
 | **Linux** | Any current distribution with glibc (Ubuntu 22.04+, Debian 12+, Fedora, RHEL/Rocky/Alma 9+) | x86-64, ARM64 | Works over SSH and on headless servers. Alpine (musl) works but may need to compile libraries. |
 
-The same commands, manifests and profiles work on all three. CI runs every Python version from 3.11 to 3.15
-on Windows, macOS and Linux.
+The same commands, manifests and profiles work on all three. The CI workflow tests every Python version from 3.11 to 3.15
+on Windows, macOS and Linux; what has been run on 0.3.0 so far is in its [testing status](docs/testing.md#status-of-030).
 
 ## Install
 
@@ -188,7 +196,7 @@ on Windows, macOS and Linux.
 | Software | Why | Where to get it |
 |---|---|---|
 | **Python 3.11 or newer, 64-bit** | Runs the tool | [python.org/downloads](https://www.python.org/downloads/). **Windows:** tick *Add python.exe to PATH* in the installer, or use the `py` launcher. **Debian/Ubuntu:** `sudo apt install python3 python3-venv python3-pip`. **macOS:** the python.org installer or `brew install python`. |
-| **pip 21.3 or newer** | Installs the tool and its libraries | Comes with Python. Upgrade it first: `python -m pip install --upgrade pip` |
+| **pip 21.3 or newer** | Installs the tool and its libraries | Comes with Python. The commands of option B below upgrade it in the virtual environment |
 | **Git** | Only for installing straight from GitHub (`pipx install git+…` or `git clone`) | [git-scm.com](https://git-scm.com/downloads). **macOS:** `xcode-select --install` |
 | **pipx** (optional, recommended) | Installs the tool in its own isolated environment | [pipx.pypa.io](https://pipx.pypa.io/stable/installation/) |
 | **An OS keychain** (optional) | Only if you want passwords remembered | Built into Windows (Credential Manager) and macOS (Keychain). **Linux** needs a Secret Service provider such as GNOME Keyring or KWallet running in your session. Headless servers usually have none. The tool then warns you and asks for the password on every run. |
@@ -206,6 +214,11 @@ terminal app. Every command in this README is typed there and run with Enter.
 
 Pick **one** of the two ways.
 
+> **0.3.0 is not released yet: the commands below install 0.2.0**, while this README describes 0.3.0. To try 0.3.0 before
+> its release, add `@version-0.3.0` to the end of the address (option A), or run `git switch version-0.3.0` right after
+> `cd vsphere-vm-deployment` (option B). It has [not been tested on a real server yet](docs/testing.md#status-of-030). If
+> vmdeploy is installed already, see [Update or uninstall](#update-or-uninstall).
+
 **A. With pipx (recommended for most people).** pipx keeps the tool separate from everything else on your
 computer and makes `vmdeploy` available in every terminal:
 
@@ -219,7 +232,7 @@ vmdeploy --version
 ```bash
 git clone https://github.com/pedramamirian/vsphere-vm-deployment
 cd vsphere-vm-deployment
-python -m venv .venv
+python -m venv .venv            # macOS/Linux: python3 -m venv .venv
 # Windows:      .venv\Scripts\activate
 # macOS/Linux:  source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -227,8 +240,8 @@ pip install -e .
 vmdeploy --version
 ```
 
-You should see `vsphere-vm-deployment 0.2.0`. This installs the `vmdeploy` command (also available as
-`vsphere-vm-deploy`).
+You should see `vsphere-vm-deployment 0.2.0`, or `0.3.0` if you chose that. This installs the `vmdeploy` command
+(also available as `vsphere-vm-deploy`).
 
 With option B, the `vmdeploy` command only exists while the virtual environment is **activated** (your prompt
 starts with `(.venv)`). In a new terminal, `cd` into the folder and activate it again first.
@@ -303,6 +316,56 @@ Updating or uninstalling keeps your profiles, remembered certificates and keycha
 [Where things are stored](#where-things-are-stored) to remove them too). After an update, the
 [CHANGELOG](CHANGELOG.md) lists what changed.
 
+**Switching to 0.3.0 before its release, and back.** An update stays on what you installed: the released version, or the
+branch `version-0.3.0`, also after the release of 0.3.0. With option A, this switches:
+
+```bash
+pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment@version-0.3.0   # to 0.3.0
+pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment                 # to the released version
+```
+
+With option B, run `git fetch`, then `git switch version-0.3.0` or `git switch main` in the folder, and update as above.
+
+Both versions use the same profiles, remembered certificates and logs. Going back to 0.2.0 after using 0.3.0 has not been
+tested. Its less strict rules apply again then, and its `access setup` and `access remove` delete the record of the roles and
+permissions that 0.3.0 set, so 0.3.0 may [not recognise them](#when-a-role-is-not-recognised) afterwards.
+
+### Behavior changes in 0.3.0
+
+**0.3.0 is not released yet and has not been tested on a real vCenter or ESXi host** ([status](docs/testing.md#status-of-030)).
+
+**What stays the same.** Every command, image source, preset and manifest setting of 0.1.0 and 0.2.0 is still there, and so is
+every option but one (`access remove --delete-user`). Your profiles, saved passwords, remembered certificates and downloaded
+images are kept. An account that 0.2.0 set up can still deploy, and `vmdeploy destroy NAME` still deletes the VMs of earlier
+versions.
+
+**What is different.** Where vmdeploy could not be sure, it used to go on, or to delete. Now it stops, or leaves things where they
+are, and says why. *Restricted* means that something still works, but only under stricter conditions. The
+[changelog](CHANGELOG.md) has every change in detail.
+
+| Kind | What changed | Why | What it means for you |
+|---|---|---|---|
+| **Restricted** | **Scripts need `--yes` to change anything.** Without it, and without a terminal, they stop with exit code 2 before signing in | They went ahead unasked, even with "no" piped into them | Add `--yes` to scripts that deploy or delete, or that change access or key providers |
+| **Restricted** | **`deploy --replace`** replaces only a VM in the folder the new one goes to, and deletes it as late as possible. With an OVA/OVF, every ESXi host that may get the new VM must first answer on port 443 with the certificate vCenter reports for it | A failure after the deletion leaves you without either VM | One host that does not answer or cannot be read stops the replacement. Choose another host, or delete the old VM yourself: [Replacing a VM](#replacing-a-vm) |
+| **Restricted** | **`destroy --batch`** deletes VMs only by their ID, on the server the batch was deployed to. **`--retry-failed`** stops on another server and, with `--yes`, when the manifest has changed since | Another server can have VMs of the same names | Results files of batches that 0.2.0 deployed straight to an ESXi host are refused. [Delete those VMs one by one](#when-destroy---batch-refuses-a-results-file) |
+| **Restricted** | **`access setup`** uses an existing role only when it is on record as setup's, and never changes the privileges of one | It used to take any role of its name, and the change applied to everyone who had the role | Where 0.2.0 or earlier set up an account, setup stops, because it does not recognise that role. Give another name with `--role-name`, or [remove the old role](#when-a-role-is-not-recognised) first. If its own role lacks a privilege, setup stops and names it, and [you decide](#when-setup-needs-other-privileges) |
+| **Restricted** | **`access remove`** takes away only roles and permissions that are on record as setup's, and `--delete-vms` deletes only VMs that the account deployed itself | It could take away or delete what someone else had made | Access set up by 0.2.0 or earlier is not recognised: [remove its roles by hand](#when-a-role-is-not-recognised). VMs deployed with those versions are kept: delete them with `vmdeploy destroy NAME` |
+| **Restricted** | **Certificates.** A remembered certificate and `--trust-fingerprint` must match, whoever signed the certificate presented. A saved vCenter root CA counts only for that vCenter and the ESXi hosts it sends uploads to. A host that gets an upload must present the certificate vCenter reports for it | Any other certificate that your system or a saved CA trusted was accepted in its place | If a remembered certificate was renewed, replace it with [`vmdeploy trust add`](#certificates). If uploads to an ESXi host stop because its certificate was replaced, reconnect the host in the vSphere Client. Run `trust add` once for each other server that you reached on a saved root CA's word |
+| **Restricted** | **Key providers.** `keyprovider add` makes the new one the default only once its backup file is saved. `keyprovider remove` needs an account that can read the whole vCenter, and a separate yes if an ESXi host or a cluster uses it or may use it | VMs with a virtual TPM cannot start again without the key | `--default` with `--no-backup` is refused. With `--yes`, a removal may need `--accept-other-use` |
+| **Restricted** | **A check that cannot read its data no longer passes**: static addresses in use, VMs that use an ISO copy, privileges for a replacement | A gap in what the account may see looked like "nothing found" | Use an account with read access at the top of the inventory. For addresses, DHCP is not affected |
+| **Restricted** | **Downloads** are not redirected from `https://` to an address without encryption. An image downloaded earlier without a checksum is compared with the server's file before it is used again | The connection was no longer protected, and a changed image went unnoticed | Use a link that stays on `https://`. With `--sha256`, the copy on your computer is used without asking the server |
+| **Restricted** | **Settings that used to be ignored are refused**, e.g. an `address` without `mode: static`, two entries for one `ovf_network`, or an empty `sha256` | You got another VM than the one you described, without a word | Correct or remove the setting that the message names |
+| **Restricted** | **A manifest cannot come from a pipe** (`-f <(command)`) | Files are read with a size limit, and only an ordinary file is sure to have an end | Save it to a file first |
+| **Changed** | Removing the default profile leaves no default | The next profile became the default, so commands without `-p` went to another server | Choose one with `vmdeploy profile default NAME`. Scripts without `-p` stop until then |
+| **Changed** | An ISO that is still being uploaded is not offered as an image. If the upload fails, vmdeploy looks at the file before it deletes it. The `vmdeploy-iso/` folder stays when it is empty | Another deployment may be using that name or folder | Nothing to do. `vmdeploy images prune` lists what is left |
+| **Changed** | Ctrl+D and closed input cancel with exit code 130. The results file of a batch says more about what is left (`recovery`, `datastore_folder`) | They ended as "Unexpected error" with exit code 1, and the file did not mention a folder that was left | Only scripts that look at these need a change |
+| **Removed** | **Automatic deletion of the datastore folder that a broken-off OVA upload leaves, and of an ISO copy that vCenter could not finish** | Both can only be deleted by their path, and another VM or deployment can have that path by then | The message names them. Delete the folder in the vSphere Client after checking that no VM uses it, and the ISO copy with `vmdeploy images prune` |
+| **Removed** | **Automatic deletion of the account's VM folder, the `vmdeploy` attribute and the ESXi user**, by `access remove` and after a failed `access setup`; and with it `access remove --delete-user` | vSphere does not say whether something that your account cannot see still uses them | The report names what is left and [how to delete it](#vmdeploy-access-remove). Scripts that pass `--delete-user` stop with exit code 2 |
+
+New options: [`trust add --trust-fingerprint`](#certificates) and
+[`keyprovider remove --accept-other-use`](#key-providers-virtual-tpm-windows-11) answer the stricter questions in scripts, and
+[`images pull --refresh`](#when-a-downloaded-image-is-used-again) downloads an image again.
+
 ---
 
 ## Quick reference
@@ -334,9 +397,9 @@ Everything you need when you come back to vmdeploy after a while. Each command i
 | Delete every VM a batch deployed | `vmdeploy destroy --batch latest` (or the results file's name) |
 | Find logs and batch results files, or keep them somewhere else | `vmdeploy logs`, `vmdeploy logs --folder PATH` |
 | List, or delete, the VMs this tool deployed | `vmdeploy list`, `vmdeploy destroy NAME` |
-| Create a restricted, deploy-only account | `vmdeploy access setup` (as an administrator) |
+| Set up a restricted, deploy-only account | `vmdeploy access setup` (as an administrator) |
 | Check what vmdeploy left in vCenter or ESXi | `vmdeploy access audit` |
-| Remove a deploy account (and optionally its VMs) | `vmdeploy access remove` |
+| Take away a deploy account's access (and optionally delete its VMs) | `vmdeploy access remove` |
 | Prepare vCenter for Windows 11 (virtual TPM) | `vmdeploy keyprovider list`, then `vmdeploy keyprovider add` |
 | Delete ISO copies on datastores that no VM uses | `vmdeploy images prune` |
 | Free disk space on this computer | `vmdeploy images clear-cache` |
@@ -347,8 +410,9 @@ Everything you need when you come back to vmdeploy after a while. Each command i
 **Good to remember**
 
 - Nothing changes in vCenter or ESXi until you confirm. Ctrl+C cancels at any time before that.
-- Commands use your default profile; `-p NAME` picks another one.
-- `--yes` never asks anything: give the answers in a manifest or as options (for scripts).
+- Commands use your default profile; `-p NAME` picks another one. vmdeploy never changes the default by itself.
+- `--yes` never asks anything: give the answers in a manifest or as options (for scripts). It also stands for the
+  confirmation, so without a terminal (a script, a pipe) a command that changes something needs it.
 - Profiles, remembered certificates, logs and downloaded images are kept in your user folder
   ([Where things are stored](#where-things-are-stored)). Passwords are only saved if you chose to.
 
@@ -431,8 +495,8 @@ Certificate trust choice:
   You can compare the fingerprint with the one in the vSphere Client (or your browser's certificate viewer
   for `https://vcsa.example.com`) to be sure you are talking to the right server.
 - **Which to choose?** `1` if you do not want anything saved (you will be asked again next time). `3` for
-  vCenter if you want it remembered: it also covers the ESXi hosts behind it and certificate renewals. `2`
-  remembers this exact certificate.
+  vCenter if you want it remembered: it also covers certificate renewals and the ESXi hosts behind it. `2`
+  remembers this exact certificate: after a renewal, connections stop until you replace it.
 
 Then type your password. A healthy result looks like this:
 
@@ -530,18 +594,21 @@ once during its first boot. At the end you get a summary like this:
 
 ```text
   VM          ubuntu01 (vm-1234)
-  Where       Lab, Lab-Cluster, datastore nvme-ds01
+  Where       Lab, cluster Lab-Cluster (DRS placement), datastore nvme-ds01
   IP address  192.0.2.50
 
-Deployment complete. Next step: open the VM's console to finish setting it up or to use it:
+Deployment complete. The VM is ready. Its console:
   https://vcsa.example.com/ui/app/vm;nav=v/urn:vmomi:VirtualMachine:vm-1234:…
-  Or connect with SSH: ssh <user>@192.0.2.50
+  (In the vSphere Client choose 'Launch Web Console' on that page. If the link does not open the VM directly, search
+  for 'ubuntu01'.)
+  Or connect with SSH: ssh alex@192.0.2.50
+Log: …/vmdeploy-20260301-091500.log
 ```
 
 ### Step 6: Use your VM
 
-Run the `ssh` command that was printed, with `<user>` replaced by the admin username you chose (for example
-`ssh alex@192.0.2.50`). If no IP address was reported, open the printed link and choose *Launch Web
+Run the `ssh` command that was printed: it has the admin username you chose. (Without first-boot settings it says `<user>`:
+put a user there that the image already has.) If no IP address was reported, open the printed link and choose *Launch Web
 Console*. For **ISO** deployments the operating system installer is waiting in that console.
 
 ### Step 7: See and remove what you created
@@ -582,7 +649,7 @@ they will do.
 | [`trust list`, `add`, `remove`](#certificates) | Review, add or forget remembered certificates and vCenter root CAs | This computer only |
 | [`keyprovider list`](#key-providers-virtual-tpm-windows-11) | Key providers, which VMs use them, which hosts can use them (vCenter only) | Nothing (read-only) |
 | [`keyprovider add`, `backup`, `default`, `remove`](#key-providers-virtual-tpm-windows-11) | Set up and manage key providers for virtual TPMs (vCenter only) | vCenter's key providers |
-| [`access setup`, `remove`](#least-privilege-deploy-account) | Create or remove a least-privilege deploy account | vSphere, after you confirm |
+| [`access setup`, `remove`](#least-privilege-deploy-account) | Give an account deploy-only access, or take that access away | vSphere, after you confirm |
 | [`access audit`](#vmdeploy-access-audit) | Report what vmdeploy left in vCenter or ESXi | Nothing (read-only) |
 
 ### Options that work on most commands
@@ -590,8 +657,8 @@ they will do.
 | Option | What it does | Example |
 |---|---|---|
 | `-p NAME`, `--profile NAME` | Use this connection profile instead of the default | `vmdeploy doctor -p lab-esxi` |
-| `-y`, `--yes` | Never ask anything: take answers from flags/manifest and stop with a clear message if one is missing. For scripts. | `vmdeploy deploy -f vm.yaml --yes` |
-| `--trust-fingerprint SHA256` | Accept a server certificate without asking (for `--yes`); compare the fingerprint first | `vmdeploy doctor --yes --trust-fingerprint 4C:3D:58:…` |
+| `-y`, `--yes` | Never ask anything: confirm in advance, take answers from flags/manifest and stop with a clear message if one is missing. For scripts, where a command that changes vCenter or ESXi stops without it. | `vmdeploy deploy -f vm.yaml --yes` |
+| `--trust-fingerprint SHA256` | Accept the server's certificate without asking (for `--yes`), for this run, and only a certificate with this fingerprint; compare it first | `vmdeploy doctor --yes --trust-fingerprint 4C:3D:58:…` |
 | `-v`, `-vv` | Show more detail (put it **before** the command) | `vmdeploy -v deploy --preset ubuntu-lts` |
 | `--version` | Show the installed version | `vmdeploy --version` |
 | `--help` | Show the command's options | `vmdeploy deploy --help` |
@@ -641,6 +708,10 @@ vmdeploy profile list              # all profiles; * marks the default
 vmdeploy profile default esxi01    # use esxi01 when no -p is given
 vmdeploy profile remove esxi01     # delete the profile and any password saved for it
 ```
+
+The first profile you create is the default. After that it changes only when you say so (`profile default`, or `profile
+add --default`). If you remove the default profile, there is none: no other server takes its place. Commands without
+`-p` then ask which profile to use, or stop with exit code 2 when they cannot ask (`--yes`, or no terminal).
 
 #### `vmdeploy forget-secret`
 
@@ -719,12 +790,42 @@ vmdeploy deploy -f examples/unattended.yaml --yes --json > result.json
 | `--local FILE` / `--pick-local` | A file in the images folder (a full path also works) / pick from a list |
 | `--url URL` | Download an `.ova` or `.iso` |
 | `--datastore-file "[ds] path"` | Use an ISO or OVA that is already on a datastore (`--datastore-iso` still works) |
-| `--sha256 HASH` | The expected checksum of the image; the deployment stops if it does not match |
+| `--sha256 HASH` | The expected checksum of the image, whatever its source; the deployment stops if it does not match, or if the value is empty |
 | `-f FILE`, `--file FILE` | A YAML manifest with your answers ([docs/manifest.md](docs/manifest.md), [examples/](examples/)) |
-| `--replace` | Delete and re-create an existing VM with the same name. You are asked first; with `--yes` only VMs this tool created are replaced |
+| `--replace` | Delete and re-create the VM with the same name **in the folder the new one goes to** (a VM of that name in another folder is never touched). You are asked first; with `--yes` only VMs this tool created are replaced. See [Replacing a VM](#replacing-a-vm) |
 | `--json` | Print a JSON summary when done (for scripts) |
 | `-p`, `--yes`, `--trust-fingerprint` | See [Options that work on most commands](#options-that-work-on-most-commands) |
 | `--batch` and the batch options | See [Deploying several VMs at once](#deploying-several-vms-at-once-batch) |
+
+##### Replacing a VM
+
+`--replace` **deletes the old VM and its disks for good**: vmdeploy keeps no copy and cannot bring it back, so back
+up what you need first. The old VM is deleted as late as possible, so most problems are found while it still exists:
+
+1. Before the review: the account's privileges (to delete the old VM and create the new one), the free space (counting
+   what the old VM frees; both never have to fit at the same time), the network, the address and the virtual TPM. If one
+   of them would stop the new VM, or cannot be checked, the old VM is not replaced.
+2. After you confirm: the ISO is uploaded or copied, or vCenter checks the OVA/OVF and its settings.
+3. Right before the deletion of the old VM:
+   - With an OVA/OVF, whose disks go to the ESXi host itself, every host that may get the new VM is tried: the one you chose,
+     or with DRS each host that is connected and not in maintenance mode. The cluster's hosts are read again for this, because
+     some may have been added or removed since the plan. A host must answer this computer on port 443, and present a valid
+     certificate that is the one vCenter reports for it. If a host, its state or the cluster's list of hosts cannot be read, a
+     host does not answer or has no reported certificate, or another host has the same name, that counts as a no. An ISO needs
+     none of this.
+   - The host you chose must still belong to the cluster or resource pool in the plan (also with an ISO): it could have been
+     moved since.
+   - The VM is read again. It must still have the same ID, name, folder and vmdeploy marker, and the account its privileges.
+
+   Otherwise nothing is deleted, and vmdeploy says why. If one host of a cluster is the problem, choose another one
+   (`placement.host`). If the check can never pass where you are, delete the old VM yourself (`vmdeploy destroy`) and deploy
+   without `--replace`. What changes after the check is not noticed, e.g. a host that is added to the cluster in that moment:
+   the upload can still fail then, with the old VM gone.
+4. The old VM is deleted, then the new one is created and its disks are uploaded.
+
+If step 4 fails after the deletion (a lost connection during the upload, a full datastore, a host whose certificate was
+replaced after step 3, or an upload that vCenter sends to another address than the host's name), the old VM is gone
+for good: vmdeploy cannot bring it back. It says so at the end, and in a batch's results file (`replaced`). Run the command again to create the new one.
 
 #### Deploying several VMs at once (batch)
 
@@ -741,7 +842,7 @@ vmdeploy deploy -f examples/batch.yaml
 vmdeploy deploy -f examples/batch.yaml --yes --json > results.json
 
 # Deploy again only the VMs that failed, were skipped or were not started. The batch prints the path of its
-# results file (batch-<date>-<time>.json, in the log folder) at the end; `latest` is the newest one there.
+# results file (batch-<date>-<time>.json, in the log folder); `latest` is the newest one there.
 # Nothing else is needed: the manifest, image, profile, batch options and answers are that run's.
 vmdeploy deploy --retry-failed latest
 vmdeploy deploy --retry-failed batch-20260301-091500.json   # an older one, by name
@@ -773,13 +874,51 @@ What you choose:
 Before anything changes, every VM is checked: free space added up per datastore across the whole batch, the
 network on each host (and the same VLAN on each), a VM compatibility every host supports, names that already
 exist (with the folder and host where they are), static addresses already in use, and the account's privileges.
+If the server does not give the data for one of these checks, the review says what was not checked; for addresses, see
+[Static addresses that could not be checked](#static-addresses-that-could-not-be-checked).
 The review lists every VM that fails a check and why; deploy the others, change your answers, or cancel. With
 `--yes` they are skipped (or, with `batch.on_check_failure: cancel`, nothing is deployed).
 
+##### Static addresses that could not be checked
+
+vmdeploy looks for a static address among those that running VMs (through VMware Tools) and ESXi hosts report. If the
+server does not give that list, or leaves out some VMs or hosts:
+
+- **An address you typed or listed** is not used: the review shows `… was not checked, so it is not used`, and the VM is
+  not deployed (in a batch, the VMs on DHCP still are). `--yes` changes nothing about that.
+- **A range** gives out no address, so those VMs fail their check: one in use could be handed out. A retry also needs the
+  results files of the batch's earlier runs, which say which addresses their VMs have; without them it gives out no new
+  address (addresses you know to be free can be given as a list).
+
+The message names what could not be read. A host that is disconnected is the usual reason: reconnect it, or remove it from
+the inventory if it is gone. Otherwise give the account read access to it, or use DHCP.
+
+A check that passes does not prove that an address is free. A running VM without VMware Tools reports no address, a
+powered-off one is not looked at, and vCenter knows nothing of other devices on the network or of VMs that this account
+may not see. Check those yourself.
+
 While the batch runs, a table shows each VM's step and progress. A VM that fails half-way is deleted (keep it with
-`--keep-failed`); `--stop-on-failure` starts no new VMs after a failure. Ctrl+C stops starting new VMs and asks
-whether to let the running ones finish or to stop and clean them up. At the end, a summary per host and a list of
-every VM that did not deploy, with the step and the reason, and a results file for `--retry-failed`.
+`--keep-failed`); if that is not possible, it stays, and the summary says so. `--stop-on-failure` starts no new VMs after
+a failure. Ctrl+C stops starting new VMs and asks whether to let the running ones finish or to stop and clean them up:
+then a VM that is complete and only waits for its address is kept, and a half-built one is treated like one that failed.
+
+When the upload of a VM's disks breaks off, the VM is not meant to stay, also not with `--keep-failed`: vCenter is asked
+to remove it, and if it does not, vmdeploy tries to. vCenter can leave the VM's folder on the datastore (8.0.3 does), with
+what was uploaded so far, which can be a lot. vmdeploy names that folder but does not delete it: a folder can only be
+deleted by its name, and once this one is gone, another VM can have one of that name. Check that no VM uses it, then delete
+it in the vSphere Client. The summary says so too, also when vmdeploy could not look for the folder. When the VM itself is
+still there, it says only that: delete the VM with `vmdeploy destroy NAME`, which deletes its disks too.
+
+At the end, a summary per host and a list of every VM that did not deploy, with the step and the reason, and a results
+file for `--retry-failed`. The summary names the VMs for which a retry is not enough: those that left a VM or its folder
+behind or replaced a VM that is now deleted, and those for which it is not known what is on the server. In the results
+file, each VM's `recovery` is `completed`, `recoverable` (run it again), `failed` (something is left or lost that a retry
+does not undo) or `unresolved` (somebody has to look), and `datastore_folder` names a folder that is, or may be, left.
+
+The results file is there from the moment you confirm the review, and is saved again whenever a VM starts, exists or ends.
+If the run is killed (a crash, a closed window, a power cut), it says which VMs were done and which were `building`, as
+far as the run knew: a VM created in the last moments may be missing from it, so also look at `vmdeploy list`. It is a
+record, not an undo: nothing is cleaned up or finished by itself.
 
 | Option | Meaning |
 |---|---|
@@ -788,9 +927,9 @@ every VM that did not deploy, with the step and the reason, and a results file f
 | `--parallel-uploads N` | Uploads from this computer at the same time (default 2): OVA/OVF disks are uploaded once per VM |
 | `--per-host N` | VMs built on one host at the same time (default 2). vCenter runs at most 8 deployments per host at once and queues the rest, so more than 8 is refused |
 | `--stop-on-failure` | Start no new VMs after one fails (for troubleshooting) |
-| `--keep-failed` | Keep a VM that failed half-way instead of deleting it |
-| `--retry-failed FILE` | Deploy only the VMs that the results file lists as failed, skipped or not started, the way that run did: its manifest, image source, profile and batch options (`--batch` is implied; anything given again on the command line wins), and the same answers: each question is answered as before (shown with "as in the first run") while the answer still fits, so only the password is asked (and nothing with `--yes`); "Change my answers" at the review changes any. Licences and passwords are never reused, nor a URL holding a password or token (it is asked again; with `--yes`, give `--url`). If that run's manifest is gone, what it set is asked again (`--yes` stops). If the image is not the one that run deployed (e.g. a newer `ubuntu-lts` build), the review says so (`--yes` stops). `latest` is the newest results file in the [log folder](#vmdeploy-logs); a file name alone is looked up there too |
-| `--replace` | VM names that already exist: delete and re-create those VMs (only VMs this tool deployed) |
+| `--keep-failed` | Keep a VM that failed half-way instead of deleting it. Not one whose disks were still being uploaded: vCenter, or else vmdeploy, tries to remove it all the same, and the summary says so if it is still there |
+| `--retry-failed FILE` | Deploy only the VMs that the results file lists as failed, skipped or not started, the way that run did: its manifest, image source, profile and batch options (`--batch` is implied; anything given again on the command line wins), and the same answers: each question is answered as before (shown with "as in the first run") while the answer still fits, so only the password is asked (and nothing with `--yes`); "Change my answers" at the review changes any. Licences and passwords are never reused, nor a URL holding a password or token (it is asked again; with `--yes`, give `--url`). If that run's manifest is gone, what it set is asked again (`--yes` stops). If the image is not the one that run deployed (e.g. a newer `ubuntu-lts` build), the review says so (`--yes` stops). The same goes for a manifest that changed since; to use it as it is now with `--yes`, give it with `-f`. On Windows, a manifest or image that the results file names on another computer (`\\server\share`) is not opened, unless the file is in the same share: give it with `-f` or `--local`. With a total number of VMs, each goes to the host the first run put it on. The retry must go to the same server as that run. VMs that were being built when that run was killed, that it could not delete, or that may exist without it knowing are retried only when no VM of that name is there. `latest` is the newest results file in the [log folder](#vmdeploy-logs); a file name alone is looked up there too |
+| `--replace` | VM names that already exist in the target folder: delete and re-create those VMs (only VMs this tool deployed). Each is deleted right before its new VM is created ([Replacing a VM](#replacing-a-vm)) |
 
 An ISO is placed once and copied by vCenter to the other datastores that need it, so it leaves your computer at
 most once. An OVA/OVF is uploaded once per VM.
@@ -815,7 +954,7 @@ vmdeploy destroy --batch RESULTS.json --batch RETRY.json   # a batch and its --r
 | Option | Meaning |
 |---|---|
 | `NAME` | The VM's name, as `vmdeploy list` shows it |
-| `--batch RESULTS.json` | The VMs a batch deployed (and a VM that failed half-way and could not be deleted then), from the results file it printed at the end (repeat for its retries). `latest` is the newest results file in the [log folder](#vmdeploy-logs) (the command says which file it took, and the list is shown before anything is deleted); a file name alone is looked up there too. A retry's file includes the run it retried, so one command deletes both. VMs renamed since are still found when the file is from the same vCenter; VMs already deleted are skipped; only VMs vmdeploy deployed are deleted (`--force` and `--datacenter` do not apply). One VM's failure does not stop the others; exit code 4 when some were not deleted |
+| `--batch RESULTS.json` | The VMs a batch deployed (and a VM that failed half-way and could not be deleted then), from its results file (repeat for its retries). `latest` is the newest results file in the [log folder](#vmdeploy-logs) (the command says which file it took, and the list is shown before anything is deleted); a file name alone is looked up there too. A retry's file includes the run it retried when that file is in the same folder or the log folder, so one command deletes both. VMs are found by their ID, so one renamed since is still found, and only on the server the batch was deployed to; VMs already deleted are skipped; only VMs vmdeploy deployed are deleted (`--force` and `--datacenter` do not apply). See [When `destroy --batch` refuses a results file](#when-destroy---batch-refuses-a-results-file). One VM's failure does not stop the others; exit code 4 when some were not deleted |
 | `--datacenter NAME` | Which datacenter, when several have a VM with that name |
 | `--force` | Also allow deleting a VM that vmdeploy did not deploy |
 | `--delete-iso` / `--keep-iso` | Delete or keep the VM's `vmdeploy-iso/` copy without being asked (default: ask; kept with `--yes`) |
@@ -824,7 +963,37 @@ vmdeploy destroy --batch RESULTS.json --batch RETRY.json   # a batch and its --r
 If the VM was installed from an ISO that vmdeploy put in a `vmdeploy-iso/` folder (uploaded from your computer
 or copied from another host), `destroy` then asks **separately** whether to delete that copy too, but only if no
 other VM uses it. The default is to keep it: the next deployment to that datastore reuses it (after checking
-it) instead of uploading or copying again. `--delete-iso` / `--keep-iso` answer the question in scripts.
+it) instead of uploading or copying again. `--delete-iso` / `--keep-iso` answer the question in scripts. The copy is also
+kept, with the reason, when it [cannot be found out](#vmdeploy-images-prune) whether another VM uses it.
+
+##### When `destroy --batch` refuses a results file
+
+A name does not say which VM is meant: a lab and a production vCenter can both have a `web-01` that vmdeploy
+deployed. `destroy --batch` therefore deletes a VM only by its ID, on the server the file names, and only when the VM's
+Notes name the same batch as the file (`batch: …`). No option changes that.
+
+- **The batch was deployed to another server.** Sign in to that one: `vmdeploy destroy --batch FILE -p PROFILE`. The
+  message names the profile that run used.
+- **The file does not say which server its VMs are on, or has no ID for a VM.** Files written by version 0.2.0 or older
+  can be like that: batches deployed straight to an ESXi host, and VMs that failed half-way and were kept. Nothing is
+  deleted for them. To remove such VMs:
+  1. Sign in to the server you believe they are on, and check with `vmdeploy list -p PROFILE` that they are there and
+     were deployed when that batch ran (`vmdeploy logs` lists the batches with their time).
+  2. Delete them one at a time with the commands `destroy --batch` prints (`vmdeploy destroy NAME --datacenter NAME`),
+     with the same `-p PROFILE` and without `--yes`. Each asks with the VM's server, folder, host and ID: compare the
+     host with the one in the results file before you confirm.
+  3. Delete a VM in the vSphere Client (or the ESXi Host Client) instead when `destroy` stops because several VMs in the
+     datacenter have that name, or when `list` does not show it: with 0.2.0, a VM whose OVA upload failed had no
+     vmdeploy marker yet.
+
+- **A VM is "not known to be this batch's".** Its Notes name another batch, or none (someone edited them). If it is one to
+  delete, use the command that is printed for it.
+- **The file cannot be used.** It is damaged, was edited, or does not belong together with the file of the run it retried.
+  It is refused as a whole. Use an intact copy, or delete the VMs one by one.
+- **The batch did not finish, or is still running.** Make sure that it is not running any more, then run the command
+  without `--yes` and confirm it.
+
+  Do not add an ID or a server to a results file by hand: it would point the deletion at whatever VM has that ID.
 
 ### Logs and results files
 
@@ -833,7 +1002,7 @@ it) instead of uploading or copying again. `--delete-iso` / `--keep-iso` answer 
 Every run writes a log file (secrets removed), and every batch writes a results file
 (`batch-<date>-<time>.json`) that `destroy --batch` and `--retry-failed` read. `vmdeploy logs` shows the
 folder they are in and lists the recent ones, newest first: for each batch, when it started, the datacenter,
-the image and how many VMs deployed.
+the image, how many VMs deployed, and whether it is running or was stopped before its end.
 
 ```bash
 vmdeploy logs                                  # the folder, recent batches and log files
@@ -847,7 +1016,7 @@ every user can write to without administrator rights. Choose another folder when
 logoff or be reachable from other computers:
 
 - **Several computers:** a synced folder (OneDrive, SharePoint) or a network share. A results file works from
-  any computer: `destroy --batch` connects to the vCenter and finds the VMs by their ID (renamed ones too).
+  any computer: `destroy --batch` connects to the server it names and finds the VMs by their ID (renamed ones too).
 - **Non-persistent virtual desktops** (VMware Horizon instant clones, Citrix): the user profile may be emptied
   at logoff, so use a home drive or synced folder. If the whole profile is reset, this setting goes with it:
   set `VMDEPLOY_LOG_DIR` in a logon script instead (and `VMDEPLOY_CONFIG_DIR` to keep profiles and
@@ -887,7 +1056,8 @@ vmdeploy images pull --url https://example.com/appliance.ova --sha256 3f5a…e91
 |---|---|
 | `--preset NAME` | A preset (`vmdeploy images list` shows them) |
 | `--url URL` | An `.ova` or `.iso` to download |
-| `--sha256 HASH` | With `--url`: the expected checksum; the download is refused if it does not match |
+| `--sha256 HASH` | The expected checksum. A download that does not match is refused; a preset whose published checksum differs is not downloaded |
+| `--refresh` | Download it again, even if a copy is already on this computer |
 
 #### `vmdeploy images prune`
 
@@ -895,11 +1065,39 @@ Lists every ISO copy vmdeploy left in `vmdeploy-iso/` folders on your datastores
 **which VMs use it**), and lets you tick which unused copies to delete. Copies a VM still uses are never offered.
 Your original images elsewhere are not touched.
 
+Do not delete copies on a datastore while somebody deploys an ISO to it: a copy that is still being written, or that a VM is
+about to be created with, is not used by any VM yet.
+
+A name with `.vmdeploy-upload-` in it is an ISO that is being uploaded right now, whose upload broke off, or that is complete
+but could not be given its own name (a VM may use that one). When an upload fails or is cancelled, vmdeploy deletes that file
+itself, and tries again for up to a minute, because the host can still hold it. If that does not work, it names the file, and you
+delete it here a little later. It also names one that does not fit what was uploaded: somebody else may have put it there, so
+find out whose it is first.
+
+A `vmdeploy-iso/` folder stays when its last copy is deleted, and is harmless when it is empty. `images prune` asks whether to
+delete an empty one (with `--yes --delete-unused` it does so without asking). A copy that gets there at that moment is deleted
+with the folder.
+
 ```bash
 vmdeploy images prune                          # list, then choose what to delete
 vmdeploy images prune --yes                    # list only
 vmdeploy images prune --yes --delete-unused    # delete every copy no VM uses
 ```
+
+A copy that a VM's snapshot refers to counts as used too: reverting to the snapshot would need it.
+
+A copy is deleted only when every VM could be checked, right before the deletion. It is marked **not found out** and kept
+when:
+
+- a VM's configuration, or that of its snapshots, cannot be read (e.g. its storage is down): make the VM accessible, or
+  remove it from the inventory;
+- your account has no read access at the top of the inventory, so it may not see every VM;
+- you are signed in to an ESXi host directly and the datastore is not on that host's own disks: other hosts' VMs may use
+  the copy. Connect to vCenter instead.
+
+When nothing can be deleted for one of these reasons, `--delete-unused` ends with exit code 1. What vmdeploy cannot see:
+VMs of another vCenter Server that shares the datastore, VMs that are not in the inventory (only their files are left), and
+VMs hidden from your account further down in the inventory. Check those yourself.
 
 #### `vmdeploy images clear-cache`
 
@@ -917,15 +1115,34 @@ changing what you chose to remember.
 
 ```bash
 vmdeploy trust list                              # remembered certificates and trusted vCenter root CAs
-vmdeploy trust add vcsa.example.com                # trust a server now (asks, like the first connection)
-vmdeploy trust add vcsa.example.com --vcenter-ca   # trust vCenter's root CA (covers its ESXi hosts too)
-vmdeploy trust remove vcsa.example.com:443         # forget it; you will be asked again next time
+vmdeploy trust add vcsa.example.com                # trust a server now, or replace its changed certificate (asks)
+vmdeploy trust add vcsa.example.com --trust-fingerprint 4C:3D:58:…   # the same without asking: only this certificate
+vmdeploy trust add vcsa.example.com --vcenter-ca   # trust vCenter's root CA, for it and its ESXi hosts
+vmdeploy trust remove vcsa.example.com:443         # forget both; you will be asked again next time
 ```
 
 `trust add` takes `--port N` for a server that does not use HTTPS port 443. `trust remove` takes the endpoint
 exactly as `trust list` shows it. With `--vcenter-ca`, a server certificate that is not trusted yet is trusted
 only for the download (you are asked, and it is not remembered; the CA covers it from then on), and the command
 stops before asking anything if the certificate does not list the name you gave.
+
+**When a remembered certificate was renewed**, every command stops with "has CHANGED" and sends nothing, whoever signed the
+new one. To replace it:
+
+1. Get the new certificate's SHA-256 fingerprint from somewhere you already trust: the vSphere Client (for an ESXi host:
+   *Configure > Certificate*), the server's console, or the person who renewed it. Not from the message itself: that is
+   what the server, or something in between, presented.
+2. Run `vmdeploy trust add <host>`. It shows the remembered fingerprint and the new certificate, and asks before it replaces
+   the one with the other. With `--trust-fingerprint` and the fingerprint from step 1 it compares them for you.
+
+If you did not expect a renewal, do not replace it: find out first why the certificate is another one.
+
+**A vCenter root CA counts for that vCenter, under the name you gave, and for ESXi hosts that this vCenter lists and sends
+uploads to.** Any other server is asked about on its own, also one with a certificate of the same CA: another vCenter, an
+ESXi host you sign in to directly, or the same vCenter by another name. That is a rule of vmdeploy, to keep one CA from
+opening every connection. Root CAs saved with 0.2.0 or earlier, where they counted for every server, are narrowed in the
+same way; nothing has to be done for their vCenter. If you connected to other servers on such a CA's word, run
+`vmdeploy trust add` for each of them (scripts with `--yes` stop until then).
 
 ### Key providers (virtual TPM, Windows 11)
 
@@ -935,27 +1152,62 @@ vCenter) after it has been backed up. vmdeploy can do all of it, as an administr
 
 ```powershell
 vmdeploy keyprovider list                                # key providers, which VMs use them, which hosts can
-vmdeploy keyprovider add                                 # add a Native Key Provider, make it the default, back it up
+vmdeploy keyprovider add                                 # add a Native Key Provider, back it up, make it the default
 vmdeploy keyprovider backup                              # back up an existing one (asks for a file password)
 vmdeploy keyprovider backup --provider NKP-01 --out D:\Keys\nkp-01.p12
 vmdeploy keyprovider default --provider NKP-01           # make an existing one the default
-vmdeploy keyprovider remove --provider NKP-Old           # refused while any VM uses it; asks you to type the name
+vmdeploy keyprovider remove --provider NKP-Old           # refused while a VM uses it, or might; asks you to type the name
 ```
 
 | Command | Options and what it does |
 |---|---|
 | `keyprovider list` | Each key provider's type, whether it is the default and backed up, which VMs use its keys (and any VM whose configuration cannot be read), and which hosts can use a Native Key Provider (in a cluster, with a TPM 2.0 if required). Changes nothing |
-| `keyprovider add` | `--name` (default `vmdeploy-nkp`), `--tpm-required` (only hosts with a physical TPM 2.0), `--default` / `--no-default` (default: yes when vCenter has none), `--backup` / `--no-backup`, `--out FILE`, `--no-password`. Shows its plan and asks before changing anything |
+| `keyprovider add` | `--name` (default `vmdeploy-nkp`), `--tpm-required` (only hosts with a physical TPM 2.0), `--default` / `--no-default` (default: yes when vCenter has none), `--backup` / `--no-backup`, `--out FILE`, `--no-password`. Shows its plan and asks before changing anything. It becomes the default only after its backup file is saved, so never with `--no-backup` |
 | `keyprovider backup` | `--provider NAME` (default: the only one, or asked), `--out FILE` (default `<provider>-<date>.p12` in the current folder; an existing file is never overwritten), `--no-password` (not recommended) |
-| `keyprovider default` | `--provider NAME`: new virtual TPMs get their keys from it |
-| `keyprovider remove` | `--provider NAME`. Refused while any VM uses its keys (those VMs could not start again), or while a VM's configuration cannot be read (it might use them) |
+| `keyprovider default` | `--provider NAME`: new virtual TPMs get their keys from it. Refused for a Native Key Provider that vCenter lists as not backed up |
+| `keyprovider remove` | `--provider NAME`. Refused while any VM uses its keys (those VMs could not start again), or while a VM's configuration cannot be read (it might use them). That is checked again right before the removal. If an ESXi host or a cluster uses it, or may, you are asked separately; with `--yes` it is refused unless you add `--accept-other-use`. See [below](#what-keyprovider-remove-cannot-see) |
 
 These need vCenter, an administrator (or an account with the `Cryptographer.ManageKeyServers` privilege), and
 a profile that signs in with a password. For scripts, the backup password can come from the
-`VMDEPLOY_BACKUP_PASSWORD` environment variable. **Keep the `.p12` file outside vCenter, and its password
+`VMDEPLOY_BACKUP_PASSWORD` environment variable. If it is set but empty (e.g. a secret missing in a CI job), nothing
+is added or exported. Only `--no-password` makes a backup without a password, and the output says so: whoever can read
+that file can restore the key provider. With a password, vCenter is asked to protect the file with it; vmdeploy does not
+open the file, so it cannot confirm that. Try a restore (e.g. on a test vCenter) before you depend on a backup. **Keep the `.p12` file outside vCenter, and its password
 separately** (for example in a password manager), never in a project folder or git repository: without both,
 VMs with a virtual TPM cannot be recovered if vCenter is lost, and whoever has both can restore the key provider.
 `backup` also works when the vSphere Client's **Back up** fails because vCenter is named by its IP address.
+
+**If a backup stops with `NO backup file of … was saved`**, vCenter was asked for it but the file did not arrive. vCenter may
+list the key provider as backed up from then on, and use it, although nobody has the file. Run `keyprovider backup` again until
+it says that the file was saved, and make no VMs with this key provider before that. With `keyprovider add`, the new key
+provider then stays in vCenter, and the default is the one it was. Once the file is saved, `keyprovider default` makes the new
+one the default.
+
+##### What `keyprovider remove` cannot see
+
+vCenter removes a key provider even while VMs need its keys. So vmdeploy looks at each VM's own files (also a
+virtual TPM's), its disks and its snapshots, and stops when one of them uses it or cannot be read. The account must be able to
+read the whole vCenter: it also stops when an ESXi host has a VM that the account was not shown, when the list of a host's VMs
+or of the hosts of a cluster (or of a standalone host's entry) cannot be read, or when a host itself is not shown. No option
+changes that.
+
+These are named, and need your explicit yes, because they may be left over or may not matter to you: ESXi hosts that have their
+host key from it, clusters or hosts that have it as a default of their own, clusters with vSAN (whether vSAN encrypts its data
+with it is not shown to vmdeploy), hosts whose key and clusters whose configuration could not be read, and clusters for which
+vCenter does not say whether they use vSAN.
+
+Some uses it cannot find out about at all:
+
+- VMs that are not in this vCenter's inventory: unregistered ones whose files are on a datastore, backups, replicas, and
+  templates in a content library. They cannot be started later without the key provider.
+- VMs in a part of the inventory that is denied to the account, when their ESXi host does not list them either, or when that
+  host, its cluster and all its VMs are denied too.
+- That a cluster or host has it as a default of its own, if vCenter does not list that: its answer looks the same as "none".
+- Other products that use its keys.
+- A VM made in the moment between the last check and the removal. vmdeploy looks once more afterwards and names it. Restore the
+  key provider from its backup file then, before that VM is powered off.
+
+Make sure that you have its backup file and password before you remove a key provider: nothing else brings it back.
 
 #### Virtual TPM: where it works
 
@@ -991,7 +1243,7 @@ providers.
 
 #### `vmdeploy access setup`
 
-Run by an **administrator** once. Creates an account that can only deploy VMs, only where you allow it, so
+Run by an **administrator** once. Sets up an account that can only deploy VMs, only where you allow it, so
 day-to-day deployments never use administrator credentials. You see the full plan before anything is created.
 
 ```bash
@@ -1030,7 +1282,7 @@ and networks), and VMs elsewhere on the same host or cluster stay out of its rea
   library on a **shared** datastore (NFS, iSCSI, vSAN) is used in place by every host. The lists show the
   host first (`192.0.2.10 › datastore1 …`, or `shared (4 hosts) › …`).
 - **You can rename or move the folder later** in the vSphere Client: the rights belong to the folder and move
-  with it, and `access remove` still finds a folder it created. VMs you move *out* of the folder are no longer
+  with it, and `access remove` still names a folder it created. VMs you move *out* of the folder are no longer
   managed by the account.
 
 On a **standalone ESXi host** you are only asked for a name for the new local user. The tool creates it with
@@ -1054,7 +1306,7 @@ vmdeploy access setup -p esxi01 --yes --user vmdeploy --no-remember     # standa
 | Option | Meaning |
 |---|---|
 | `--user` | vCenter: existing user (`user@domain`). ESXi: name of the local user to create (default `vmdeploy`) |
-| `--new-folder NAME` | vCenter: create a folder just for this account (recommended), at the top (`vmdeploy-ops`) or inside an existing folder (`Lab/vmdeploy-ops`); `access remove` deletes it when empty |
+| `--new-folder NAME` | vCenter: create a folder just for this account (recommended), at the top (`vmdeploy-ops`) or inside an existing folder (`Lab/vmdeploy-ops`). It stays when the access is removed |
 | `--datacenter`, `--folder`, `--compute` | vCenter: where VMs may be created. `--folder` picks an existing folder (`/` is the datacenter's top VM folder); `--compute` is a cluster or host name (repeat it for several, e.g. for batches) |
 | `--datastore`, `--network` | vCenter: which datastores and networks may be used (repeat the option for more than one) |
 | `--image-datastore` | vCenter: where the account may find images. `all` (default): see every datastore, copy rights where images are; `none`; or datastore names (repeatable) for copy rights only there |
@@ -1062,39 +1314,156 @@ vmdeploy access setup -p esxi01 --yes --user vmdeploy --no-remember     # standa
 | `--remember` / `--no-remember` | ESXi: save the generated password in the OS keychain / show it once |
 | `--role-name` | Name of the role to create (default `vmdeploy-deployer`) |
 
+You can run setup again, for the same account or another one. It uses the roles it created before as they are, and **never
+changes the privileges of an existing role**: if it needs others than a role has, it stops before changing anything. See
+[When setup needs other privileges](#when-setup-needs-other-privileges), and for a role of that name that it is not known to
+have created, [When a role is not recognised](#when-a-role-is-not-recognised).
+
+If setup fails or you cancel it, it takes away the access it had given so far. A folder, the custom attribute or an ESXi user
+that it had created by then stays, for the reason given under [`access remove`](#vmdeploy-access-remove), and is named.
+
 Details and safety rules: [docs/least-privilege.md](docs/least-privilege.md).
 
 #### `vmdeploy access remove`
 
-Run by an administrator. Lists everything `access setup` created (permissions, roles, the ESXi user, the
-local profile and saved password), asks to confirm, and deletes it. Permissions you created yourself are
-never touched.
-
-```bash
-vmdeploy access remove
-vmdeploy access remove -p esxi01 --yes --delete-user vmdeploy   # unattended (ESXi); see notes below
-```
-
-On ESXi, the local user is deleted automatically when the host confirms vmdeploy created it. Otherwise you are
-asked, and with `--yes` you name it with `--delete-user`.
-
-**VMs the account deployed.** If the account's folder still holds VMs, `access remove` lists them and asks
-what to do: **keep them** (only the access is removed; the folder stays), **delete them now** (it powers them
-off and deletes them in the same administrator session, but only VMs deployed by vmdeploy), or cancel. With
-`--yes` the VMs are kept unless you add `--delete-vms`. A folder that setup created is deleted once it is
-empty, and you can run `access remove` again later to finish the clean-up.
+Run by an administrator. Takes away the access that `access setup` gave: its permissions and roles, the local profile and the
+saved password. It lists them and asks you to confirm. Permissions that setup did not set are never touched, even with the role
+setup created and for the same account: that role then stays, and only setup's permissions go. See
+[When a permission is kept](#when-a-permission-is-kept).
 
 ```bash
 vmdeploy access remove                         # asks what to do with the account's VMs
-vmdeploy access remove --yes --delete-vms      # unattended: delete the account's VMs, the access and its folder
+vmdeploy access remove --yes                   # unattended: take the access away, keep the VMs
+vmdeploy access remove --yes --delete-vms      # also delete the VMs that this account deployed
 ```
+
+**What stays, and how to delete it.** The folder, the custom attribute and the ESXi user are never deleted, also when they
+look unused. vSphere does not say that something is hidden from your account, not even from an administrator with read access at
+the top: a VM in the folder, another folder with a value for the attribute, or a permission of the user. None of them gives
+access by itself. The plan and the report at the end name each one with what your account sees of it, and so does every later
+`access remove` as long as it is there. There are two exceptions:
+
+- If `access remove` refuses because of a role that it does not know, it names them, but does not say how to delete them: the
+  access may still be in use.
+- If it stops before its plan because something cannot be read, such as the VMs in the folder, it says only that. It has taken no
+  access away then, and changed nothing in vSphere: solve the problem and run it again. (A certificate that you chose to
+  remember while connecting stays saved on your computer.)
+
+Check each one with an account that sees everything, and delete it by hand if nobody uses it:
+
+| What stays | Check first | Delete it |
+|---|---|---|
+| VM folder made by setup | That it holds no VM and no folder, and that nobody else has a permission on it | vSphere Client: right-click the folder, **Remove from Inventory**. Not **Delete from Disk**, which also deletes the files of every VM in it |
+| Custom attribute `vmdeploy` | That nothing else has a value for it. As long as your account sees another object with one, such as a folder that setup made for another account, the report names it and says "Do not delete it". An empty value counts too and is named as one: someone may have cleared it, or may still use the attribute there | vSphere Client: **Tags & Custom Attributes > Custom Attributes**. This deletes its value on every object |
+| Local ESXi user | That it has no other permission | ESXi Host Client: **Host > Manage > Security & users > Users**. This also ends every other permission it has |
+| vCenter user | That it is not used for anything else | vSphere Client: **Administration > Single Sign On > Users and Groups** (the vSphere API cannot delete it), or the directory it is from |
+
+An ESXi user is named in a later run only on the computer that `access setup` was run on: its record there says that setup made
+the user. (`access audit` also lists users whose name starts with `vmdeploy`.) The record is matched to the host by the host's
+ID. If that ID is not known, only the host's address is left to go by, and another host may have that address by now. The host's
+ID says nothing about its users either: someone may have deleted the user and made another one. So the report says that it may be
+another user of the same name if only the address matched, if the host does not describe the user as made by setup, or if the
+user cannot be read. Then make sure that it is the one that setup made before you delete it.
+
+The report also lists the **permissions that the account still has**. It cannot list one on an object that is hidden from your
+account, a global permission of vCenter, or one that the account has through a group. So "none that your account sees" does not
+mean that the account has no access.
+
+**VMs in the account's folder.** `access remove` lists them and asks what to do: **keep them**, **delete** those it lists with
+"yes" (it powers them off and deletes them in the same administrator session), or cancel. With `--yes` the VMs are kept unless
+you add `--delete-vms`. It deletes a VM only when all of this holds, in the plan and again right before the deletion:
+
+- **The VM's Notes say that this very account deployed it**, through this server, and name the VM's own ID (its instance UUID).
+  vmdeploy writes that into the Notes of each VM it deploys (`account:`, `server:`, `instance-uuid:`), so whoever can see the VM
+  can read the account's name there. Notes can be edited: this guards against mistakes, it is not proof.
+- **This run takes setup's deploy permission on the folder away from that very account.** The permission must be on record as
+  set by setup, and unchanged. No other permission of the account counts, nor does the fact that setup made the folder for it.
+- Neither the VM, nor the account's folder or a folder in between, has a permission that setup did not set.
+- The VM is still in the account's folder.
+
+If any of this cannot be read, the VM is kept.
+
+Every other VM stays, and the list says why: one that was **deployed with an earlier version** (its Notes do not name the
+account), one that another account deployed, such as an administrator, and a copy (it has the Notes of the original and an ID of
+its own). An account of a domain counts only under the name that the server used when the VM was deployed: `CORP\deployer` and
+`corp.example.com\deployer` are taken for two accounts. Delete such a VM on its own with
+[`vmdeploy destroy NAME`](#vmdeploy-destroy), which shows it and asks.
+
+**Decide about the VMs when you take the access away.** If you run `access remove` again later, it still names the VMs in a folder
+that setup made, but deletes none, also with `--delete-vms`: setup's permission on the folder is gone by then, and that no other
+one is seen does not show that the account has no access any more. The same goes when someone took that permission away or changed
+it by hand, whatever else the account still has. Delete them one by one with `vmdeploy destroy NAME`.
 
 | Option | Meaning |
 |---|---|
-| `--delete-vms` | Also delete the VMs in the account's folder (only VMs deployed by vmdeploy). Default: keep them |
+| `--delete-vms` | Also delete the VMs that this account deployed into its folder, in the run that takes its access away. Default: keep them |
 | `--delete-iso` / `--keep-iso` | With deleted VMs: delete or keep the ISO copies they used, if nothing else uses them |
-| `--delete-user NAME` | ESXi: delete this local user even when the host cannot confirm vmdeploy created it (repeatable) |
 | `--role-name NAME` | The role name setup used, if it was not the default `vmdeploy-deployer` |
+
+`--delete-user` is no longer available. A script that passes it stops before anything is changed.
+
+##### When setup needs other privileges
+
+A newer version of vmdeploy may need privileges that setup's role does not have. Changing a role changes what **every** account
+that has it may do, and vSphere does not show a permission on an object that is hidden from your account. So `access setup`
+never does it: it stops with `Setup needs other privileges than its existing role has`, names the privileges, and changes
+nothing. (A role with privileges that setup never gives is [not recognised](#when-a-role-is-not-recognised) at all.) Accounts that are set up keep what they have; `vmdeploy doctor -p <their profile>` shows
+whether a deployment lacks something. Decide how to go on:
+
+1. **Change the role yourself.** In the vSphere Client under **Administration > Access Control > Roles** (ESXi Host Client:
+   **Host > Manage > Security & users > Roles**), look at **Usage**: everyone listed there gets the change. Make the change that the
+   message names, and run `access setup` again.
+2. **Set the access up again.** Run `vmdeploy access remove`, then `vmdeploy access setup` with `--folder` and the account's
+   folder. The roles are made anew and the VMs stay. If the role stays because others have it, use 1 or 3. On ESXi the user stays
+   as well: delete it by hand first, or choose another name with `--user`.
+3. **Use other roles for another account**: `vmdeploy access setup --role-name NAME`.
+
+##### When a role is not recognised
+
+vSphere does not record who created a role, and its name, its privileges or the account that has it prove nothing.
+`access setup` and `access remove` treat a role as setup's own only when its **ID** is on record: on this computer (setup
+notes the server and the ID that it returns for each new role) or in the label of the folder setup created. The record is checked
+against the server: a role with privileges setup does not give, a role that was deleted and made again, or a deploy role
+without the read-only role that belongs to it is not setup's. It is a safeguard against mistakes, not proof: both places can
+be edited by whoever can write your user profile, or rename folders in vCenter. Any other role is left alone, and there is no option to
+delete it anyway. That can include a role setup did create:
+
+- **Access set up by 0.2.0 or earlier.** Those versions kept no role IDs, and could take over an existing role.
+- **Another computer than the one used for the setup**, when setup used an existing folder (only a folder that setup
+  creates is labelled) or on an ESXi host (which has no folders).
+
+`access setup` then stops with `Role … already exists on this server`, and `access remove` with `Nothing was changed`; both
+say why. Use the computer the setup was run on, or manage the role yourself:
+
+1. In the vSphere Client, open **Administration > Access Control > Roles**, select `vmdeploy-deployer` and look at
+   **Usage**: which accounts have it, and where. On an ESXi host, use the Host Client: **Host > Manage > Security & users
+   > Roles**.
+2. If only the deploy account has it, delete it there, and `vmdeploy-deployer-read` (and `-images`, `-browse`) too. This
+   takes the role away from **everyone** who has it. If others have it, take away only the deploy account's permissions.
+3. Run `vmdeploy access remove` once more if setup had created a folder: with the roles gone, it names the folder, its label
+   and the VMs that are left, and how to delete them.
+
+For new access in the meantime, `access setup --role-name NAME` uses other roles.
+
+##### When a permission is kept
+
+vSphere does not record who set a permission either. The same account may have setup's role on another object because an
+administrator gave it, or a permission that setup set may have been changed since. So setup notes each permission it sets on
+this computer: the object, the account, the role's ID and whether it applies to objects inside. `access remove` takes away
+only permissions that still match. Any other one stays, with its role, and is named with the account and the object. That can
+include permissions setup did set:
+
+- **Access set up with a version that did not note them yet**, or **on another computer**. There only the read-only
+  permission at the top of the inventory and, if setup created the folder, the one on that folder are recognised. If the
+  setup was run on another computer, cancel and run `access remove` there: it knows all of them.
+- **A permission someone changed**, e.g. so that it applies to objects inside.
+
+`access setup` does not replace such a permission (it stops before changing anything), nor take it over when it is just the
+one setup would set: it says so, and `access remove` keeps it.
+There is no automatic migration of access that was set up earlier: whose a permission is, is for you to decide.
+
+To remove what is left, open the object that is named in the vSphere Client, take away the account's permission on its
+**Permissions** tab if nobody needs it, and run `vmdeploy access remove` again: the role goes once nothing uses it.
 
 #### `vmdeploy access audit`
 
@@ -1105,6 +1474,10 @@ inventory uses** (for example after a VM was removed with *Remove from Inventory
 Disk*), and ISO copies in `vmdeploy-iso/` that no VM uses. Each area says "nothing found" or lists what it found
 and how to remove it. Nothing is changed.
 
+It reports what your account can see. Without read access at the top of the inventory it says that there may be more
+permissions, folders and VMs, and that files listed as unused may belong to a VM it does not see. If your account is only
+denied an object further down, vSphere does not tell, and "nothing found" does not cover that object.
+
 It also **reminds you about the user accounts** used with `access setup` (remembered on this computer, without
 passwords) and any account whose name starts with `vmdeploy`, and says whether each still exists. That is not
 a leftover, since accounts are yours to manage, but it helps you delete one created only for vmdeploy.
@@ -1113,9 +1486,7 @@ a leftover, since accounts are yours to manage, but it helps you delete one crea
 vmdeploy access audit            # sign in as an administrator to see everything
 ```
 
-**What stays for you to delete by hand (vCenter):** the user account itself, because the vSphere API cannot
-delete vCenter Single Sign-On users (*Administration → Single Sign On → Users and Groups*), and any folder you
-made yourself. `access remove` reminds you.
+What `access remove` leaves, and how to delete it by hand, is listed under [`vmdeploy access remove`](#vmdeploy-access-remove).
 
 ---
 
@@ -1123,13 +1494,36 @@ made yourself. `access remove` reminds you.
 
 | Source | How to use it | Integrity check |
 |---|---|---|
-| Local file | Put it in `images/` (ignored by git) and use `--local name.ova`, or `--pick-local` to choose. A full path also works. | SHA-256 against `--sha256` / `image.sha256` if given; otherwise the hash is computed and shown. |
-| URL | `--url https://…/file.ova` or `.iso`. Cached in your user cache folder and reused on later runs. | Against `--sha256` if given. Otherwise the hash is shown and remembered, and you are warned if the file at that URL changes later. |
-| Preset | `--preset ubuntu-lts`, `ubuntu-24.04`, `ubuntu-22.04` (`vmdeploy images list` shows all). | SHA-256 published in Canonical's image metadata. |
+| Local file | Put it in `images/` (ignored by git) and use `--local name.ova`, or `--pick-local` to choose. A full path also works. | SHA-256 against `--sha256` / `image.sha256` if given; otherwise the hash is computed and shown. For an `.ovf`, the SHA-256 is that of the descriptor (the `.ovf` file) only. |
+| URL | `--url https://…/file.ova` or `.iso`. Cached in your user cache folder and reused on later runs ([when](#when-a-downloaded-image-is-used-again)). | Against `--sha256` if given. Otherwise the hash is shown and remembered, and you are warned if the file at that URL has changed. |
+| Preset | `--preset ubuntu-lts`, `ubuntu-24.04`, `ubuntu-22.04` (`vmdeploy images list` shows all). | SHA-256 published in Canonical's image metadata, and against `--sha256` / `image.sha256` if given. A preset always gives the newest build: for an earlier one, use its download link with `--url`. |
 | File on a datastore | `--datastore-file "[datastore1] path/file.iso"` (ISO, OVA or OVF), or choose **"A file already on a datastore"** to pick from a list | ISO: confirmed present; with `--sha256` it is read once and checked. OVA/OVF: read once into your cache (needs that much free space on your computer, see below), then its manifest is verified like any OVA. |
 
 For **OVA/OVF** packages, every file listed in the package's `.mf` manifest is verified **before** anything
-is uploaded, and the bytes sent to the host are hashed again during upload.
+is uploaded, and the bytes sent to the host are hashed again during upload. The manifest shows that the package is
+complete and undamaged, not who made it: whoever changes a disk can change the manifest too. Only a SHA-256 from the
+publisher tells you that.
+
+Files that nothing vouches for are named before the review, and again in it: `Not integrity-checked: disk2.vmdk (its .mf
+manifest does not list them)`. A SHA-256 that matches covers a whole `.ova`, but not the disks next to an `.ovf`. A
+package with a file missing is refused before anything is created.
+
+### When a downloaded image is used again
+
+- **With a checksum** (`--sha256`, `image.sha256`, or a preset's published one): when the copy on this computer still has
+  that SHA-256. It is then the right file, whatever the server has by now.
+- **Without one**: the server is asked whether the file has changed since the download. If it has, it is downloaded
+  again and the change is said, also in the review. If the server says it has not, the copy is used. If that cannot be
+  found out (you are offline, or the server gives neither a version nor a date), the copy is used and the output and the
+  review say that it was **not** compared, and how old it is.
+- **When a batch is retried**: the copy its first run deployed, as long as it is on this computer, so all its VMs get the
+  same image.
+- `vmdeploy images pull --url … --refresh` downloads it again in any case.
+
+The server's word that nothing changed is not an integrity check; only a checksum is.
+
+Downloads follow redirects, but never from `https://` to an address without encryption. When the URL has no checksum and
+leads to another server, the output names that server.
 
 ### Why an OVA on a datastore passes through your computer
 
@@ -1192,7 +1586,7 @@ guest:
 
 Use it with `vmdeploy deploy -f my-vm.yaml`. Full reference: [docs/manifest.md](docs/manifest.md).
 Ready-made examples in [examples/](examples/): `minimal.yaml`, `ubuntu-server.yaml`, `appliance-ova.yaml`,
-`iso-install.yaml`, `unattended.yaml`.
+`iso-install.yaml`, `batch.yaml`, `unattended.yaml`. pipx does not install them: open the one you want on GitHub and save it.
 
 ---
 
@@ -1205,17 +1599,19 @@ Ready-made examples in [examples/](examples/): `minimal.yaml`, `ubuntu-server.ya
   time; a saved secret is only ever used for the server, account and sign-in method it was saved for.
   Automation can use the `VMDEPLOY_PASSWORD`, `VMDEPLOY_CLIENT_SECRET` and `VMDEPLOY_ACCESS_TOKEN`
   environment variables, and `VMDEPLOY_BACKUP_PASSWORD` for key provider backups. All of them are removed
-  from logs.
+  from logs, and from the errors and warnings on screen, in results files and in `--json`. The one secret that is shown on
+  purpose is the password of a new ESXi user made by `access setup`, once.
 - **Certificates**: nothing to set up beforehand. The first time the tool connects to a server whose
   certificate your OS does not already trust, it shows the certificate and offers these choices:
   - *Trust for this session*: nothing is saved; you are asked again next time.
-  - *Trust and remember*: pins that exact certificate; if it ever changes you are warned and asked again.
-  - *Trust this vCenter's root CA* (vCenter only; not for a certificate that has changed, nor for one that does
-    not list the name you connected by, which no CA could make valid):
+  - *Trust and remember*: pins that exact certificate; if it ever changes, connections stop until you replace it
+    ([how](#certificates)), even if your OS or a saved root CA would accept the new one.
+  - *Trust this vCenter's root CA* (vCenter only; not for one that does not list the name you connected by, which no CA
+    could make valid):
     downloads the CA bundle vCenter publishes, over a connection pinned to the certificate you are looking
     at, and saves it only if it actually validates that certificate. Best when vCenter uses its own CA
-    (VMCA, the default), because it also covers its ESXi hosts and certificate renewals. Like any CA you trust,
-    it then vouches for every certificate it has signed, whichever server presents it.
+    (VMCA, the default), because it also covers certificate renewals and its ESXi hosts. It counts for this vCenter
+    only, not for other servers with a certificate of the same CA, nor in place of a certificate you chose to remember.
   - *Cancel* (the default): disconnects before any credentials are sent.
 
   If the certificate does not list the name you connected by (common when vCenter was installed with its IP
@@ -1223,9 +1619,10 @@ Ready-made examples in [examples/](examples/): `minimal.yaml`, `ubuntu-server.ya
   it lists to be this server, use that one instead (in the profile too): for that name, *Trust this vCenter's
   root CA* works, and once you have chosen it, later connections need no question.
 
-  `vmdeploy doctor` shows which kind of trust is in use. ESXi hosts that receive disk uploads are trusted
-  automatically when their certificate matches the thumbprint vCenter reports for them. Every choice is
-  written to the log with the certificate's fingerprint.
+  `vmdeploy doctor` shows which kind of trust is in use: *validated* (the certificate chain and the name were checked
+  against your OS or this vCenter's root CA) or *pinned* (this exact certificate was accepted; no CA vouches for it). ESXi
+  hosts that receive disk uploads must present the certificate whose thumbprint vCenter reports for them, whatever else
+  accepts it, and need no question then. Every choice is written to the log with the certificate's fingerprint.
 
 ## Unattended / automation use
 
@@ -1245,13 +1642,22 @@ Manifest paths may use `/` on every OS, including Windows.
 
 - `--yes` never prompts. A missing answer stops the run before anything changes and names the manifest
   field to set (exit code 2).
+- Without a terminal, a command that changes vCenter or ESXi stops before signing in unless you add `--yes` (exit code
+  2). Input piped into it (`echo yes | vmdeploy …`) is not read as an answer. Commands that only read (`list`,
+  `inventory`, `doctor`, `access audit`) work without it.
 - Untrusted certificates are refused in `--yes` mode. Trust them once interactively (`vmdeploy trust add`),
-  or pass `--trust-fingerprint <SHA-256>` after verifying the fingerprint out-of-band.
+  or pass `--trust-fingerprint <SHA-256>` after verifying the fingerprint out-of-band. With that option, any other
+  certificate is refused, also one that your OS trusts.
 - Exit codes: `0` success, `1` error, `2` configuration / missing input, `3` licence restriction,
-  `4` a batch deployed some VMs but not all, `130` cancelled or declined. A batch where no VM deployed exits
-  with `1`.
+  `4` a batch deployed some VMs but not all, or `destroy --batch` left some of its VMs, `130` cancelled or declined. A batch
+  where no VM deployed exits with `1`, and so does `destroy --batch` when every deletion failed.
 
 ## Troubleshooting
+
+**`Nothing was changed`** in a message is about what you asked the command to do: it did none of it, so no VM and no access was
+changed. What you confirmed separately before that stays: a key provider that you set up in vCenter while `deploy` asked its
+questions, and a profile, password or certificate that you chose to save. So do downloaded images and the log
+([Where things are stored](#where-things-are-stored)).
 
 | You see | What to do |
 |---|---|
@@ -1259,8 +1665,34 @@ Manifest paths may use `/` on every OS, including Windows.
 | `running scripts is disabled on this system` | See the note under [Install the tool](#install-the-tool). |
 | `Failed building wheel for pyyaml` | See [If pip tries to compile something](#if-pip-tries-to-compile-something). |
 | `The certificate presented by … is not trusted` | You used `--yes`, which never asks. Run the same command without `--yes` once, or pass `--trust-fingerprint`. |
+| `The certificate of … has CHANGED since you chose to remember it` | It was renewed, or the connection is being intercepted. Compare the new fingerprint with the one in the vSphere Client, then replace the remembered one with `vmdeploy trust add`: see [Certificates](#certificates). |
+| `vCenter reports another certificate for this host than the one it presents` | Nothing was sent to the ESXi host. Its certificate was replaced and vCenter still has the old thumbprint, or the connection is being intercepted. Compare the certificate with the host's own; if it is right, reconnect the host in the vSphere Client. See [docs/authentication.md](docs/authentication.md#certificates). |
+| `… does not present the certificate given with --trust-fingerprint` | As above: verify the new fingerprint, then use that one. |
+| `--trust-fingerprint is not a SHA-256 certificate fingerprint` | It is empty (a script's unset variable?), cut off, or a SHA-1 thumbprint. Nothing was sent. |
+| `The root CA saved from … counts only for that vCenter …` | This is another server, or the same one by another name. Trust it on its own: see [Certificates](#certificates). |
+| `… is damaged: …` (`trusted_hosts.json`, `profiles.yaml`) | A file vmdeploy keeps was cut off or edited. It is not guessed at: restore it, or delete it and set it up again. |
 | `… is not trusted (Hostname mismatch …)` or `(IP address mismatch …)`, or the prompt says the certificate does not list the name | The certificate does not list the name you used (see *Names/IPs* at the prompt), e.g. a vCenter installed with its IP address as its name. If you know one of the names or addresses it lists to be this server, use that one in the profile (`vmdeploy profile add`). Otherwise check the fingerprint before choosing *Trust and remember*. |
 | `A value is needed for: …` | You used `--yes` and an answer is missing. The message names the manifest field or option to add. |
+| `… needs your confirmation, and there is no terminal to ask in` | The command runs in a script or gets its input from a pipe. Run it in a terminal, or add `--yes` if it should go ahead without asking. |
+| `… this batch was deployed to another server` or `… does not say which server its VMs are on` | See [When `destroy --batch` refuses a results file](#when-destroy---batch-refuses-a-results-file). Nothing was deleted. |
+| `The existing VM … was not replaced: the disks could not be uploaded to the ESXi host …` | The old VM is untouched. The message says what is wrong with that host: it does not answer on port 443, its certificate is not the one vCenter reports, or none is reported. See step 3 of [Replacing a VM](#replacing-a-vm). |
+| `The existing VM … was already deleted` | A `--replace` failed after the old VM was deleted. Fix the cause shown and run it again; the old VM can only come back from a backup. See [Replacing a VM](#replacing-a-vm). |
+| `Whether … was created could not be found out` | The connection was lost, or you pressed Ctrl+C twice, while the VM was being created. Look for it with `vmdeploy list` and delete it with `vmdeploy destroy NAME` before you try again. |
+| `… its folder … is still on the datastore`, `whether its folder … is still there could not be found out` or `Whether vCenter removed … could not be found out` | The upload of the VM's disks broke off. What was uploaded so far, which can be a lot, is, or may be, still in that folder on the datastore. vmdeploy does not delete the folder, because another VM can have one of that name by now. If `vmdeploy list` still shows the VM, delete it with `vmdeploy destroy NAME`, which deletes its disks too. Then look for the folder in the vSphere Client (the datastore's *Files* tab) before you try again, and delete it if no VM uses it (a VM's *Edit Settings* shows the folder of its disks). If that is refused, the ESXi host may still hold the files: try again after a few minutes. |
+| `… may be the unfinished copy` or `Whether an unfinished copy is left … could not be found out` | vCenter could not copy an ISO to another datastore, and a file is, or may be, at the place of that copy. vmdeploy does not delete it, because another deployment can have put it there meanwhile. Make sure that nobody deploys an ISO to that datastore at the moment, then delete the file with `vmdeploy images prune`. |
+| `What was uploaded is left at …` or `Whether an unfinished upload is left at … could not be found out` | The upload of an ISO broke off, or the file on your computer was changed after it was checked. vmdeploy tried to delete what was uploaded, which can be several GB, but it is, or may be, still on the datastore under a temporary name. Delete it with `vmdeploy images prune`; if space is short there, before you try again. If that fails, the host may still hold the file: try again a little later. |
+| `The file at … does not fit what was uploaded, so it was not deleted` | The upload of an ISO failed, and the file at its temporary name is larger than what was uploaded, or has become smaller since. Somebody else may have put it there. Find out whose it is before you delete it with `vmdeploy images prune`. |
+| `… was not checked, so it is not used` or `no address was taken from …` | See [Static addresses that could not be checked](#static-addresses-that-could-not-be-checked). |
+| `Role … already exists on this server` in `access setup`, or `it is not known to be setup's` in `access remove` | Nothing was changed. See [When a role is not recognised](#when-a-role-is-not-recognised). |
+| `the server did not say which role it made …`, `the server lists no role with the ID that it gave …` or `role … was renamed by someone else right after it was made` in `access setup` | Setup knows a new role only by the ID that the server returns. Nothing showed which role that is, or someone changed it at that moment, so setup stopped and took the access away again. The message names a role that may be left: see who uses it before you delete it, then run setup again. |
+| `Setup needs other privileges than its existing role has` in `access setup` | Nothing was changed. See [When setup needs other privileges](#when-setup-needs-other-privileges). |
+| `--delete-user is no longer available` in `access remove` | Nothing was changed. Run it without that option, and delete the user in the ESXi Host Client if nobody uses it. See [`access remove`](#vmdeploy-access-remove). |
+| `… deployed it, and this run takes no deploy permission on the folder away from that account` in `access remove` | Another account deployed the VM, such as an administrator. Or the account's permission on the folder was taken away or changed before, so nothing shows whether it still uses the VM. Delete the VM with `vmdeploy destroy NAME` if nobody needs it. |
+| `Kept VM …: its Notes do not say which account deployed it` in `access remove` | An earlier version deployed the VM. Delete it with `vmdeploy destroy NAME` if it is no longer needed. |
+| `The SHA-256 you supplied is not that of preset …` | The preset has a newer build than the one you expect. Use that build's download link with `--url` (or its file with `--local`) and the same `--sha256`, or check the new build's checksum and use that. |
+| `… already has role 'vmdeploy-deployer', set or changed by someone else …` in `access setup` | Nothing was changed. The account has a permission there that setup has no record of. See [When a permission is kept](#when-a-permission-is-kept). |
+| `NO backup file of … was saved` | vCenter made the backup, or may have, but the file did not arrive. Run `vmdeploy keyprovider backup` again until it says that the file was saved, and do not use the key provider for VMs before that. |
+| `VMDEPLOY_BACKUP_PASSWORD is set but empty` | Nothing was exported. Set it to the password for the backup file, or unset it to be asked. |
 | Exit code 3, licence explanation | The host has the free ESXi licence, which does not allow creating VMs through the API. |
 | Privileges missing in `doctor` | Use an administrator account, or ask one to run `vmdeploy access setup` for you. |
 | `Datastore '…' was not found` | Datastore names are case-sensitive and must match exactly; `vmdeploy inventory` lists them. |
@@ -1269,7 +1701,7 @@ Manifest paths may use `/` on every OS, including Windows.
 | Windows 11 stops: the host is not in a cluster, or there is no vCenter | See [Virtual TPM: where it works](#virtual-tpm-where-it-works). |
 | `already has rights across this vCenter` in `access setup` | Use a dedicated account that is in no group (see [Step 4](#step-4-use-a-restricted-account-for-deployments-optional-recommended)). |
 | No IP address reported for an appliance | Many appliances (routers, firewalls) do not report their address to vCenter; check in the VM console. |
-| `The session is not authenticated` | vCenter and ESXi end sessions that are idle for a while (30 minutes by default). When a review was left open that long, vmdeploy asks for the password again before changing anything (`--yes` runs sign in again by themselves); with a federated (SSO) sign-in, run the command again. |
+| `The session is not authenticated` | vCenter and ESXi end sessions that are idle for a while (30 minutes by default). When a download or a review took that long, vmdeploy asks for the password again before it checks or changes anything (`--yes` runs sign in again by themselves); with a federated (SSO) sign-in, run the command again. |
 | Anything else | Run the command again with `-v` (`vmdeploy -v deploy …`) and look at the log file printed at the end. |
 
 ## Where things are stored
@@ -1288,8 +1720,9 @@ be kept in another folder instead, e.g. one that outlasts a logoff or is shared 
 | Passwords / client secrets | Credential Manager | Keychain | Secret Service (GNOME Keyring, KWallet) | Only stored if you enable it for the profile |
 
 On Linux the standard `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` variables are respected.
-The override variables accept `~` on every OS (e.g. `VMDEPLOY_CACHE_DIR=~/vm-images`). The log path is
-also printed after every run. Downloaded image files get names that are valid on all three systems.
+The override variables accept `~` on every OS (e.g. `VMDEPLOY_CACHE_DIR=~/vm-images`). The path of a run's log is printed
+after a deployment and with most errors; `vmdeploy logs` lists the logs. Downloaded image files get names that are valid on
+all three systems.
 
 ### Using vmdeploy without saving any credentials or certificates
 
@@ -1327,6 +1760,9 @@ To remove everything after uninstalling, also delete the folders listed in the t
   hosts in one batch is planned. Each VM of an OVA/OVF batch is uploaded from your computer; deploying once and
   cloning the rest (and templates, Content Library, choosing targets by vSphere tag) is to be explored.
   Datastore clusters (Storage DRS) cannot be chosen as a target; choose their datastores.
+- **An upload of a VM's disks that breaks off** can leave the VM's folder on the datastore, with what was uploaded so far.
+  vmdeploy names it, and you delete it in the vSphere Client. A copy of an ISO that vCenter could not finish can stay too, and
+  so can an ISO whose upload broke off, if it could not be deleted: those you delete with `vmdeploy images prune`.
 - **First-boot network settings** (`guest.network`) configure the first network adapter only; configure any
   others inside the guest.
 - **OVAs/OVFs always pass through your computer**, even when already on a datastore (vSphere's import works
@@ -1339,8 +1775,10 @@ To remove everything after uninstalling, also delete the folders listed in the t
   vmdeploy does not create clusters, and does not offer host-local TPM keys on ESXi without vCenter (Broadcom
   does not support it). An External KMS (Standard Key Provider) on hosts outside a cluster is under review:
   Broadcom's product documentation does not state whether it needs a cluster, so vmdeploy does not block it.
-- **Not yet tested in a real environment** (covered by simulator tests): DRS clusters ("Let DRS choose the
-  host"), distributed switches (VDS portgroups), vSphere 9, and federated sign-in. Reports welcome.
+- **Not yet tested in a real environment**: 0.3.0, and with it everything that [changed in it](#behavior-changes-in-030)
+  ([status](docs/testing.md#status-of-030)). Of what 0.2.0 already had, these were tested with the simulator only: DRS
+  clusters ("Let DRS choose the host"), distributed switches (VDS portgroups) and vSphere 9. Federated sign-in was tested only
+  with a simulated identity provider. Reports welcome.
 - **Federated sign-in** follows Broadcom's documented token-exchange flow but has not yet been tested against
   a real identity provider (reports welcome); the browser-based authorization-code flow and Windows SSPI are not implemented.
 - **Ubuntu preset metadata** is fetched over HTTPS and image hashes are verified, but the GPG signature of
@@ -1350,7 +1788,7 @@ To remove everything after uninstalling, also delete the folders listed in the t
 
 ## Reporting problems
 
-Open an issue with the command you ran, what you expected, and the log file printed at the end of the run.
+Open an issue with the command you ran, what you expected, and that run's log file (`vmdeploy logs` lists them, newest first).
 Passwords, tokens, session cookies and cloud-init user-data are removed from logs automatically, but please
 look the log over before attaching it.
 

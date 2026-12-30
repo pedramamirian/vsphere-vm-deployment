@@ -7,7 +7,7 @@ import logging
 import pytest
 from typer.testing import CliRunner
 
-from vsphere_vm_deployment import logsetup, paths
+from vsphere_vm_deployment import localstate, logsetup, paths
 from vsphere_vm_deployment.cli import _results_files, app
 from vsphere_vm_deployment.errors import ConfigError
 from vsphere_vm_deployment.logfiles import batch_files, read_batch, results_file
@@ -129,16 +129,14 @@ def test_logging_falls_back_when_the_folder_cannot_be_written(no_override, isola
     chosen = isolated_dirs / "read-only"
     chosen.mkdir()
     paths.write_settings({"log_folder": str(chosen)})
-    real = logging.FileHandler
-    calls = []
+    real = localstate.create
 
-    def handler(path, *a, **k):
-        calls.append(path)
-        if len(calls) == 1:
+    def create(path):
+        if path.parent == chosen:
             raise PermissionError(13, "Access is denied")
-        return real(path, *a, **k)
+        return real(path)
 
-    monkeypatch.setattr(logging, "FileHandler", handler)
+    monkeypatch.setattr(localstate, "create", create)
     log_file = logsetup.setup_logging(0)
     try:
         assert log_file.parent == no_override

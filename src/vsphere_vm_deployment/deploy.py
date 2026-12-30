@@ -7,9 +7,10 @@ checks) is read-only on the server side.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import logging
 import re
-import secrets
 import threading
 import time
 import urllib.parse
@@ -20,20 +21,51 @@ from pyVmomi import vim, vmodl
 from rich.markup import escape as esc
 from rich.table import Table
 
-from . import __version__, appliances, compat, crypto, guestspecs, isolib, netcheck, vmnotes
+from . import (
+    __version__,
+    appliances,
+    compat,
+    crypto,
+    guestspecs,
+    inventory,
+    isolib,
+    limits,
+    localstate,
+    netcheck,
+    vmnotes,
+)
 from . import cloudinit as ci
 from . import ovf as ovflib
 from .batchplan import has_placeholder
 from .connection import Connection, connect, ensure_session
-from .errors import ConfigError, DeploymentError, PreflightError, TrustError, UserAborted, VmDeployError
+from .errors import (
+    ChecksumMismatch,
+    ConfigError,
+    DeploymentError,
+    PreflightError,
+    TrustError,
+    UserAborted,
+    VmDeployError,
+)
 from .images import ResolvedImage, resolve
-from .inventory import ClusterInfo, DatacenterInventory, DatastoreInfo, GiB, HostInfo, NetworkInfo, discover
+from .inventory import (
+    ClusterInfo,
+    DatacenterInventory,
+    DatastoreInfo,
+    ExistingVM,
+    GiB,
+    HostInfo,
+    NetworkInfo,
+    discover,
+)
+from .logsetup import FILE_ONLY, scrub
 from .manifest import VM_NAME_RE, GuestSpec, Manifest, Provisioning
 from .ovf import OvfPackage
+from .privileges import UNREAD, none_exposed, replace_problems
 from .privileges import check as check_privileges
 from .profiles import Profile
-from .tasks import wait_task
-from .transfer import datastore_url_path, upload_stream
+from .tasks import fault_message, task_info, wait_task
+from .transfer import datastore_url_path, norm_sha256, upload_stream
 from .trust import TrustManager
 from .ui import DeploymentView, Prompter, console
 from .units import human_size
@@ -145,7 +177,10 @@ def read_key_file(path) -> str:
     mark (Notepad) is stripped, and UTF-16 (`>` / `Out-File` in Windows PowerShell 5.1) is detected by its
     BOM; otherwise the leading BOM character would make a valid key fail the format check.
     """
-    raw = path.read_bytes()
+    try:
+        raw = limits.read_file(path, limits.TEXT)
+    except (OSError, limits.TooLarge) as e:
+        raise ConfigError(f"Could not read the SSH public key {path}: {getattr(e, 'strerror', None) or e}") from e
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return raw.decode("utf-16", errors="replace").strip()
     return raw.decode("utf-8-sig", errors="replace").strip()
@@ -225,7 +260,7 @@ class Plan:
     power_on: bool = True
     wait_for_ip: bool = True
     snapshot: bool = False
-    replace_vm: object = None
+    replace_vm: ExistingVM | None = None  # deleted right before the new VM is created (_replace_existing)
     warnings: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)  # must be fixed before deploying (e.g. IP conflict)
     # A batch's shared plan: every host the batch's VMs may run on (the questions asked once for all of them,
@@ -243,11 +278,27 @@ class Plan:
         return set()
 
 
+_UNCHECKED_HOST = ("A VM is only replaced when every ESXi host that may get the new one passed the check of its certificate. "
+                   "Choose a single host that does (`placement.host`), or delete the old VM yourself (`vmdeploy destroy`) "
+                   "and deploy without --replace.")
+
+
+def _reporter(conn) -> str:
+    """Who reports the certificate thumbprint of an upload host, for the messages."""
+    return "vCenter" if conn.is_vcenter else "the ESXi host you are signed in to"
+
+
+_OLD_PLAN = "Run the deployment again: its plan then has the hosts, clusters and resource pools as they are now."
+
+
 class Deployment:
     # A batch deployment sets its `batch:` settings here (batch.BatchDeployment); None for one VM.
     batch_spec = None
     keep_partial = False  # a batch with --keep-failed keeps a VM that failed half-way instead of deleting it
     cleanup_failed = False  # deleting a VM that failed half-way failed too: it is still there (a batch reports it)
+    # The folder on the datastore of an import that broke off, unless it is known to be gone (a batch reports it):
+    # {"path": "[ds] name" or None, "outcome": "left" (it is still there) or "unknown" (it could not be looked for)}
+    folder_left: dict | None = None
 
     def __init__(self, opts: DeployOptions, steps=STEPS):
         self.o = opts
@@ -271,10 +322,22 @@ class Deployment:
         self.vm = None
         self.created = False
         self.vm_ready = False  # set once the VM is fully built; later failures never delete it
+        # The new VM's ID and instance UUID, from the moment it exists (kept when it is deleted again)
+        self.vm_id: str | None = None
+        self.vm_uuid: str | None = None
+        # Asked for, and not known yet whether it exists: an interruption right then must not lose it
+        self.creating = False
+        self.vm_notes: str | None = None  # the Notes it was asked for with: they tell it from any other VM
+        self.create_task = None  # an ISO install's CreateVM task
+        self.lease = None  # an OVA/OVF import's lease, until the import is complete
+        self.unconfirmed = False  # it may exist, but the server could not say so
+        self.replaced: str | None = None  # the VM it replaces: "deleted", or "unfinished" (stopped part-way)
         self.summary: dict = {}
+        self.batch_id: str | None = None  # the batch this VM belongs to: in its Notes and in the results file
 
     # ================================================================================== entry point
     def run(self) -> dict:
+        self.p.require_consent("Deploying a VM")  # before signing in and downloading anything
         try:
             with self.view:
                 try:
@@ -287,7 +350,7 @@ class Deployment:
                     self.view.fail_running("unexpected error (see log)")
                     raise
         except BaseException as e:
-            self._cleanup_after_failure(e)
+            self._clean_up(e)
             raise
         finally:
             if self.pkg:
@@ -299,15 +362,19 @@ class Deployment:
     def _run_steps(self) -> None:
         inv = self._prepare()
         self._plan_and_review(inv)
-        # the review may have been open longer than the server's idle timeout: interactive runs ask for the password
-        # again, --yes runs sign in again by themselves
-        if ensure_session(self.conn, self.p) and not self.p.interactive:
-            self._say(f"[dim]The session had expired while the review was open: signed in again as "
-                      f"{esc(self.conn.user)}.[/]")
+        self._renew_session()  # the review may have been open for a long time
         self._build()
 
+    def _renew_session(self) -> None:
+        """Sign in again if the server ended the session while it was idle (a long download, a question left open): the
+        checks would otherwise fail, or worse, find nothing. Interactive runs ask for the password again, --yes runs
+        sign in again by themselves."""
+        if ensure_session(self.conn, self.p) and not self.p.interactive:
+            self._say(f"[dim]The session had expired: signed in again as {esc(self.conn.user)}.[/]")
+
     def _say(self, markup: str) -> None:
-        """A message for the user outside the step view (e.g. during clean-up). A batch shows it on the VM's row."""
+        """A message for the user outside the step view (e.g. during clean-up). A batch shows it on the VM's row.
+        `markup` is Rich markup: names, paths and error texts in it are escaped, or "[datastore1]" would vanish."""
         console.print(markup)
 
     def _status(self, text: str):
@@ -321,6 +388,7 @@ class Deployment:
         v.start("connect", self.o.profile.endpoint)
         self.conn = connect(self.o.profile, self.p, self.trust)
         v.done("connect", f"{self.conn.product} as {self.conn.user}")
+        self._check_server()
 
         # ---------------------------------------------------------------- discover
         v.start("discover")
@@ -349,15 +417,20 @@ class Deployment:
                    style="green")
         return inv
 
+    def _check_server(self) -> None:
+        """Right after signing in: is this the server the run is meant for? (A batch's retry checks it.)"""
+
     def _plan_and_review(self, inv) -> None:
         v = self.view
         # ------------------------------------------------- configure -> preflight -> review (repeatable)
         # "Change my answers" at the review comes back here; the image, sign-in and inventory are reused.
         while True:
+            self._renew_session()  # the image may have taken longer than the server keeps an idle session
             v.start("configure")
             self.plan = self._configure(inv)
             v.done("configure", f"{self.plan.name} on {self._target_label()}")
 
+            self._renew_session()
             v.start("preflight")
             self._preflight()
             if self.plan.blockers:
@@ -374,10 +447,8 @@ class Deployment:
         v.done("plan", "confirmed")
 
     def _build(self) -> None:
-        """Create the VM from the confirmed plan (everything that changes vCenter/ESXi happens from here on)."""
-        if self.plan.replace_vm is not None:
-            self._destroy(self.plan.replace_vm, "existing VM (replace)")
-
+        """Create the VM from the confirmed plan (everything that changes vCenter/ESXi happens from here on). A VM
+        it replaces is deleted as late as possible (_replace_existing)."""
         if self.image.is_iso:
             self._deploy_iso()
         else:
@@ -416,10 +487,10 @@ class Deployment:
         skipped: list[str] = []
         with console.status("Looking for ISO and OVA files on all datastores..."):
             for dc in getattr(self, "inv", None).datacenters.values() if getattr(self, "inv", None) else []:
-                isos += isolib.find_images(dc, skipped)
+                isos += [i for i in isolib.find_images(dc, skipped) if not isolib.is_upload(i.path)]
         if skipped:
             console.print(f"[yellow]Not searched ({len(skipped)} datastore(s) this account may not browse): "
-                          f"{', '.join(sorted(skipped))}. An administrator can let it read images there with "
+                          f"{esc(', '.join(sorted(skipped)))}. An administrator can let it read images there with "
                           "`vmdeploy access setup` (image datastores).[/]")
         typed = "__type__"
         # Each entry carries its datacenter: datastore names (and so paths) can repeat across datacenters.
@@ -464,13 +535,17 @@ class Deployment:
             self.image.source_kind = "datastore_ova"
             self.image.display = f"{value.strip()} (read through this computer)"
         else:
-            self.image = resolve(kind, value, sha256=sha256, prompter=self.p, progress_factory=progress_factory)
+            self.image = resolve(kind, value, sha256=sha256, prompter=self.p, progress_factory=progress_factory,
+                                 same_as=self._earlier_image_sha256())
             if self.image.source_kind == "datastore_iso" and sha256:
                 self._verify_datastore_iso(sha256)
         v.end_transfer()
         v.done("image", f"{self.image.display}  [{self.image.format.upper()}]")
-        v.note("image", f"Integrity: {self.image.integrity}", style="green" if "match" in self.image.integrity
-               else "yellow")
+        v.note("image", f"Integrity: {self.image.integrity}", style="green" if self.image.verified else "yellow")
+
+    def _earlier_image_sha256(self) -> str | None:
+        """The SHA-256 of the image of the run that this one repeats (a batch's retry)."""
+        return None
 
     def _datacenter_of(self, ds_name: str):
         """The datacenter whose datastore `ds_name` a path refers to: the deployment's datacenter once it is chosen
@@ -532,7 +607,7 @@ class Deployment:
         base = self._datastore_cache(full)
         ovf_local = self._read_datastore_file(full, progress_factory, dest=base / safe_filename(path),
                                               expected_sha=expected_sha)
-        info = parse_descriptor(ovf_local.read_text(encoding="utf-8-sig"))
+        info = parse_descriptor(ovflib.read_descriptor(ovf_local))
         for href in info.files:
             target = (base / href).resolve()
             if "://" in href or href.startswith(("/", "\\")) or base.resolve() not in target.parents:
@@ -540,46 +615,55 @@ class Deployment:
                                   hint="Only packages whose files sit next to the .ovf can be used.")
             self._read_datastore_file(f"[{ds_name}] {folder + '/' if folder else ''}{href}", progress_factory,
                                       dest=target)
-        mf = path.rsplit(".", 1)[0] + ".mf"
-        try:
-            self._read_datastore_file(f"[{ds_name}] {mf}", progress_factory, dest=ovf_local.with_suffix(".mf"),
-                                      optional=True)
-        except DeploymentError as e:
-            log.debug("no manifest next to the OVF: %s", e)
+        # Only a listing says that there is no .mf. One that is there but cannot be read stops here: without it the package
+        # would pass as one that never had checksums.
+        name = path.rpartition("/")[2]
+        dc = self._datacenter_of(ds_name).obj
+        ds = next((d for d in dc.datastore if d.name == ds_name), None)
+        listing = isolib.list_folder(ds, ds_name, folder)
+        if name not in listing:
+            raise DeploymentError(f"Whether {full.strip()} has an .mf file with its checksums is not known: the list of its "
+                                  "folder does not have the .ovf itself.", hint="Try again.")
+        mf = next((n for n in listing if n.lower() == f"{name.rsplit('.', 1)[0]}.mf".lower()), None)
+        mf_local = ovf_local.with_suffix(".mf")
+        if mf is None:
+            mf_local.unlink(missing_ok=True)  # one read earlier: the package on the datastore has none (any more)
+        else:
+            self._read_datastore_file(f"[{ds_name}] {folder + '/' if folder else ''}{mf}", progress_factory, dest=mf_local)
         return ovf_local
 
     def _read_datastore_file(self, full: str, progress_factory, *, dest: Path | None = None,
-                             optional: bool = False, expected_sha: str | None = None, step: str = "image") -> Path:
+                             expected_sha: str | None = None, step: str = "image") -> Path:
         """Read a datastore file once into the local cache. A copy read earlier is used again only while it is the
         same file: with `expected_sha`, when it still has that SHA-256 (and a fresh read must have it); otherwise
-        when the datastore file's size and last-modified time are unchanged since it was read. Notes go to `step`.
+        when the datastore file's size and last-modified time are known to be those it had when it was read, and the
+        copy still has the content that was read. Notes go to `step`.
         A SHA-256 computed here is kept in `_fresh_sha`, so the file is not hashed again in this run."""
         import hashlib as _hashlib
 
         from .images import _norm_sha, _read_meta, _write_meta, safe_filename
-        from .transfer import read_stream, sha256_file
+        from .transfer import part_file, read_stream, sha256_file
 
         ds_name, path = isolib.split(full)
         dest = dest or self._datastore_cache(full) / safe_filename(path)
         dc = self._datacenter_of(ds_name)  # e.g. a typo in --datastore-file: a clear error
         remote_size, modified = isolib._stat(self.conn, dc.obj, full.strip()) or (None, None)
-        if optional and remote_size is None:
-            raise DeploymentError(f"{full.strip()} does not exist")
         want = _norm_sha(expected_sha) if expected_sha else None
         fresh = self.__dict__.setdefault("_fresh_sha", {})
         if dest.exists() and remote_size and dest.stat().st_size == remote_size:
-            if want is not None:
-                same = sha256_file(dest) == want
-            else:
-                same = modified is None or _read_meta(dest).get("modified") == modified
-            if same:
-                if want is not None:
-                    fresh[str(dest)] = want
+            read = _read_meta(dest)
+            must = want or (read.get("sha256") if modified is not None and read.get("modified") == modified else None)
+            if must and sha256_file(dest, progress_factory(f"Checking the copy of {dest.name} read earlier",
+                                                           remote_size)) == must:
+                fresh[str(dest)] = must
                 self.view.note(step, f"Using the copy read earlier from {full.strip()} ("
-                                     + ("SHA-256 checked)." if want else "unchanged since)."), style="dim")
+                                     + ("SHA-256 checked)." if want else "unchanged since: the same size and "
+                                        "modification time)."), style="dim")
                 return dest
-            self.view.note(step, f"The copy read earlier from {full.strip()} is out of date; reading it again.",
-                           style="dim")
+            self.view.note(step, f"The copy read earlier from {full.strip()} "
+                                 + ("is out of date" if want or modified is not None else
+                                    "cannot be compared (the datastore gave no modification time)")
+                                 + "; reading it again.", style="dim")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if remote_size:
             check_local_space(dest.parent, remote_size, f"read {full.strip()}")
@@ -589,33 +673,29 @@ class Deployment:
                 self.view.note(step, f"{dest.name} ({human_size(remote_size)}) is read once into this computer's "
                                      f"cache ({dest.parent}); {what}. Later deployments of the same file reuse it.",
                                style="dim")
-        part = dest.with_name(dest.name + ".part")
         decision, url, headers = self._datastore_http(full)
         h = _hashlib.sha256()
-        try:
-            with open(part, "wb") as out:
-                def sink(chunk: bytes) -> None:
-                    out.write(chunk)
-                    h.update(chunk)
+        with part_file(dest) as part:
+            try:
+                with open(part, "wb") as out:
+                    def sink(chunk: bytes) -> None:
+                        out.write(chunk)
+                        h.update(chunk)
 
-                read_stream(decision, url, sink, headers=headers, progress_factory=progress_factory,
-                            description=f"Reading {dest.name} from the datastore")
-        except DeploymentError as e:
-            part.unlink(missing_ok=True)
-            if " 401 " in e.message or " 403 " in e.message:
-                raise DeploymentError(f"This account may not read {full.strip()}: {e.message}",
-                                      hint=f"An administrator can allow it with `vmdeploy access setup` (choose "
-                                           f"{ds_name} as an image datastore).") from e
-            raise
-        if want is not None and h.hexdigest() != want:
-            from .errors import ChecksumMismatch
-
-            part.unlink(missing_ok=True)
-            raise ChecksumMismatch(f"SHA-256 of {full.strip()} does not match the expected value (or the file "
-                                   f"changed after it was checked).\n  expected {want}\n  got      {h.hexdigest()}",
-                                   hint="Nothing was uploaded. Check the value and the file, then run the "
-                                        "deployment again.")
-        part.replace(dest)
+                    read_stream(decision, url, sink, headers=headers, progress_factory=progress_factory,
+                                description=f"Reading {dest.name} from the datastore")
+            except DeploymentError as e:
+                if " 401 " in e.message or " 403 " in e.message:
+                    raise DeploymentError(f"This account may not read {full.strip()}: {e.message}",
+                                          hint=f"An administrator can allow it with `vmdeploy access setup` (choose "
+                                               f"{ds_name} as an image datastore).") from e
+                raise
+            if want is not None and h.hexdigest() != want:
+                raise ChecksumMismatch(f"SHA-256 of {full.strip()} does not match the expected value (or the file "
+                                       f"changed after it was checked).\n  expected {want}\n  got      {h.hexdigest()}",
+                                       hint="Nothing was uploaded. Check the value and the file, then run the "
+                                            "deployment again.")
+            part.replace(dest)
         _write_meta(dest, source=full.strip(), size=remote_size, modified=modified, sha256=h.hexdigest())
         fresh[str(dest)] = h.hexdigest()
         return dest
@@ -720,12 +800,11 @@ class Deployment:
                                         "Checking the ISO's SHA-256 (read once, not stored)", strict=True)
         want = _norm_sha(expected)
         if digest != want:
-            from .errors import ChecksumMismatch
-
             raise ChecksumMismatch(f"SHA-256 of {self.image.display} does not match the expected value.\n"
                                    f"  expected {want}\n  got      {digest}",
                                    hint="Check the value from your download portal, or replace the file.")
         self.image.sha256 = digest
+        self.image.verified = True
         self.image.integrity = "SHA-256 matches the value you supplied (read once through this computer)"
 
     def _inspect_package(self) -> None:
@@ -735,14 +814,13 @@ class Deployment:
             raise ConfigError(f"Unsupported image format: {self.image.format}")
         self.pkg = OvfPackage(self.image.path)
         info = self.pkg.info
-        n_files = len(self.pkg.manifest_entries())
-        if n_files:
+        self.pkg.check_files()
+        if self.pkg.manifest_entries():
             adv = v.begin_transfer("inspect", "Verifying package manifest", self.pkg.manifest_bytes())
             verified = self.pkg.verify_manifest(adv)
             v.end_transfer()
             v.note("inspect", f"Package manifest: {verified} file(s) verified", style="green")
-        else:
-            v.note("inspect", "Package has no .mf manifest; contents could not be integrity-checked")
+        self._note_unverified_files()
         hw = info.hardware(self.m.ovf.deployment_option)
         opts = info.deployment_options
         if len(opts) > 6:  # e.g. Cisco's 16: a range here, the full list when choosing
@@ -770,6 +848,30 @@ class Deployment:
             self._accept_eulas(info.eulas)
         v.done("inspect")
 
+    def _note_unverified_files(self) -> None:
+        """Say which of the package's files nothing vouches for. A checked SHA-256 covers all of an .ova, but only the
+        descriptor of an .ovf, whose disks are separate files."""
+        pkg, img = self.pkg, self.image
+        unlisted = pkg.unlisted()
+        if not unlisted:
+            return
+        if img.verified and img.format == "ova":
+            self.view.note("inspect", "The image's SHA-256 covers every file in the package", style="green")
+            return
+        why = ("the package has no .mf manifest" if pkg.manifest_text is None else
+               "its .mf manifest does not list them" if pkg.manifest_entries() else
+               "its .mf manifest has no checksum that vmdeploy can read (SHA-1, SHA-256 or SHA-512)")
+        if img.verified:
+            unlisted = [n for n in unlisted if n != pkg.descriptor_name]
+        elif pkg.manifest_text is None:  # nothing was promised: a note, not a warning at the review as well
+            self.view.note("inspect", "Package has no .mf manifest; contents could not be integrity-checked")
+            return
+        if unlisted:
+            shown = ", ".join(unlisted[:5]) + (f" and {len(unlisted) - 5} more" if len(unlisted) > 5 else "")
+            text = f"Not integrity-checked: {shown} ({why})."
+            self.view.note("inspect", text)
+            img.warnings.append(text)
+
     def _accept_eulas(self, eulas: list[str]) -> None:
         with self.p.section("Licence agreement"):
             if not self.p.interactive:
@@ -784,7 +886,7 @@ class Deployment:
             for i, text in enumerate(eulas, 1):
                 lines = text.splitlines()
                 title = eula_title(text)
-                console.rule(f"Licence {i} of {n}" + (f": {title}" if title else ""))
+                console.rule(f"Licence {i} of {n}" + (f": {esc(title)}" if title else ""))
                 if len(lines) <= EULA_SHOW_LINES and len(text) <= EULA_SHOW_CHARS:
                     console.print(text, markup=False)
                 else:
@@ -829,7 +931,7 @@ class Deployment:
                     # The short ones scrolled away with that text: show them again, right above the question.
                     for k, t in enumerate(eulas, 1):
                         if k not in long_ones:
-                            console.rule(f"Licence {k} of {n}" + (f": {eula_title(t)}" if eula_title(t) else ""))
+                            console.rule(f"Licence {k} of {n}" + (f": {esc(eula_title(t))}" if eula_title(t) else ""))
                             console.print(t, markup=False)
                             console.rule()
             self.p.record("Licence", f"{n} agreement(s) accepted")
@@ -843,7 +945,7 @@ class Deployment:
         folder = log_dir() / "licences"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{stem}-licence-{i}.txt"
-        path.write_text(text, encoding="utf-8")
+        localstate.write(path, text)
         return path
 
     # ================================================================================== configure
@@ -1105,8 +1207,8 @@ class Deployment:
                           + "). Press Enter to accept or type other values.[/]")
         elif self.image.is_iso and plan.guest_id:
             sug = guestspecs.suggest(plan.guest_id, getattr(self, "_guest_descriptors", {}).get(plan.guest_id))
-            console.print(f"[dim]Suggested sizing for {plan.guest_id}: {sug.cpu} vCPU, {sug.memory_mb / 1024:g} GB "
-                          f"RAM, {sug.disk_gb} GB disk ({sug.source}). Press Enter to accept or type more.[/]")
+            console.print(f"[dim]Suggested sizing for {esc(plan.guest_id)}: {sug.cpu} vCPU, {sug.memory_mb / 1024:g} GB "
+                          f"RAM, {sug.disk_gb} GB disk ({esc(sug.source)}). Press Enter to accept or type more.[/]")
         hint = ((lambda kind: appliances.hint(app, kind)) if app else
                 (lambda kind: guestspecs.hint(kind, sug)) if sug else (lambda kind: ""))
 
@@ -1167,6 +1269,9 @@ class Deployment:
             if max_cpu and plan.cpu > max_cpu:
                 plan.warnings.append(f"{plan.cpu} vCPU is more than the {max_cpu} logical CPUs on {ref.name}; "
                                      "the VM may not power on.")
+            if not ref.allocation_known:
+                plan.warnings.append(f"How much CPU and memory the VMs on {ref.name} already have could not be read, so "
+                                     "overcommitment was not checked.")
             ratio = (ref.allocated_vcpus + plan.cpu) / ref.cpu_threads if ref.cpu_threads else 0
             if ratio > 4:
                 plan.warnings.append(f"{ref.name} would have {ref.allocated_vcpus + plan.cpu} vCPU on "
@@ -1272,6 +1377,10 @@ class Deployment:
         slots = ovf_nets or [None] * max(1, len(specs))
         # `ovf_network` binds an entry to that image network; the other entries fill the remaining networks in
         # order. An entry is used once, and one that fits nowhere is an error rather than silently dropped.
+        bound = [s.ovf_network for s in specs if s.ovf_network]
+        if twice := sorted({n for n in bound if bound.count(n) > 1}):
+            raise ConfigError(f"networks: ovf_network {', '.join(map(repr, twice))} is used by several entries.",
+                              hint="Give each image network one entry.")
         named = {s.ovf_network: s for s in specs if s.ovf_network}
         unknown = sorted(set(named) - set(ovf_nets))
         if unknown:
@@ -1637,6 +1746,7 @@ class Deployment:
     def _preflight(self) -> None:
         plan, v = self.plan, self.view
         conn = self.conn
+        plan.warnings[:0] = self.image.warnings  # said when the image was read; the review repeats them
         for w in plan.warnings:
             v.note("preflight", w)
         if plan.extra_disks and self.pkg:
@@ -1647,42 +1757,160 @@ class Deployment:
                                      "controller(s); extra disks need a SCSI or NVMe controller. Remove "
                                      "resources.extra_disks (add the disks after deployment instead).")
         if plan.name in plan.dc.vm_names and self.o.replace:
-            from .inventory import find_vm_with
-
-            # the VM and its Notes in one read; an unreadable configuration is missing, i.e. not marked (no crash)
-            found = find_vm_with(conn, plan.name, ["config.annotation"], root=plan.dc.vm_folder)
-            existing, props = found if found else (None, {})
-            marked = existing is not None and vmnotes.is_marked(props.get("config.annotation"))
-            if not marked and not self.p.interactive:
-                raise PreflightError(f"--replace refuses to delete '{plan.name}' non-interactively because it was not "
-                                     "deployed by this tool.")
-            with self.p.section("Replace existing VM"):
-                if not self.p.confirm(f"Delete the existing VM '{plan.name}' (power off + delete from disk) and "
-                                      "re-create it?", default=False, assume=marked):
-                    raise UserAborted("Replace declined; nothing was changed.")
-            plan.replace_vm = existing
-        targets = {"folder": plan.folder, "resource_pool": plan.pool, "datastore": plan.datastore.obj,
-                   "network": plan.networks[0][1].obj if plan.networks else None, "virtual_machine": plan.folder}
-        if plan.compat_upgrade:
-            targets["compatibility_upgrade"] = plan.folder
+            self._choose_replaced_vm()
         if plan.vtpm:
-            targets["vtpm"] = plan.folder
             self._check_vtpm()
+        targets = privilege_targets(plan)
         missing = check_privileges(conn, targets)
-        if missing is None:
+        if missing is None and none_exposed(conn):
             v.note("preflight", "Privilege check not available on this server; skipped", style="dim")
+        elif missing is None:
+            plan.warnings.append(UNREAD)
+            v.note("preflight", UNREAD)
         else:
             for group, ids in missing.items():
                 msg = f"Missing privileges on {group.replace('_', ' ')}: {', '.join(ids)}"
                 plan.warnings.append(msg)
                 v.note("preflight", msg, style="red")
+        if plan.replace_vm is not None:
+            for why in [*replace_problems(conn, plan.replace_vm.obj, targets, iso=self.image.is_iso, missing=missing),
+                        *self._no_room_after_replacing(plan)]:
+                plan.blockers.append(f"'{plan.name}' is not replaced: {why}.")
+                v.note("preflight", plan.blockers[-1], style="red")
         if self.image.source_kind == "datastore_iso":
             self._check_iso_on_datastore()
         elif self.image.is_iso and self.image.path:
             self._find_same_iso_on_datastores()
         self._check_static_ip()
+        for why in self._outdated_certificates().values():
+            plan.blockers.append(why)
+            v.note("preflight", why, style="red")
         if self.appliance and self.appliance.portgroup_security:
             self._check_portgroup_security()
+
+    def _outdated_certificates(self) -> dict[str, str]:
+        """The plan's ESXi hosts whose remembered certificate is not the one vCenter reports for them, each with what to do.
+        An OVA's disks go to the host itself, and that upload is refused then (trust.vouch): said in the plan, as far as it
+        is known without connecting to a host. Before a VM is deleted for an upload, _check_upload_hosts looks closely."""
+        if self.image.is_iso or not self.conn.is_vcenter or not self.trust.store.entries()["pins"]:
+            return {}
+        found = {}
+        for _obj, props in inventory.collect(self.conn, vim.HostSystem, ["name", "summary.config.sslThumbprint"]):
+            name, reported = props.get("name"), props.get("summary.config.sslThumbprint")
+            if name in self.plan.host_names and self.trust.outdated(name, 443, reported):
+                found[name] = (f"the certificate remembered for the ESXi host {name} is not the one vCenter reports for it "
+                               "now, so the disks could not be uploaded to it. After a renewal, check the new one and run "
+                               f"`vmdeploy trust add {name}`.")
+        return found
+
+    def _place(self) -> str:
+        return f"the cluster {self.plan.cluster.name}" if self.plan.cluster else "the resource pool in the plan"
+
+    def _hosts_by_now(self) -> list:
+        """The ESXi hosts of the cluster, or the standalone host, that the plan's resource pool belongs to now. The new VM goes
+        into that pool. The plan may be hours old: hosts are added to clusters, and moved into and out of them. Raises
+        DeploymentError when that cannot be read, or when the host chosen in the plan is not one of them any more."""
+        plan, home, hosts, where = self.plan, None, None, self._place()
+        try:
+            if plan.pool is not None:
+                home = inventory.properties_of(self.conn, vim.ResourcePool, [plan.pool],
+                                               ["owner"]).get(plan.pool._moId, {}).get("owner")
+            if home is not None:
+                hosts = inventory.properties_of(self.conn, vim.ComputeResource, [home], ["host"]).get(home._moId, {}).get("host")
+        except Exception as e:  # noqa: BLE001 - vSphere faults, a lost connection
+            raise DeploymentError(f"which ESXi hosts belong to {where} now could not be read: {fault_message(e)}",
+                                  hint=f"{_OLD_PLAN} {_UNCHECKED_HOST}") from e
+        if hosts is None:
+            raise DeploymentError(f"which ESXi hosts belong to {where} now could not be read",
+                                  hint=f"{_OLD_PLAN} {_UNCHECKED_HOST}")
+        if plan.host and plan.host.obj._moId not in {h._moId for h in hosts}:
+            raise DeploymentError(f"the ESXi host {plan.host.name} does not belong to {where} any more", hint=_OLD_PLAN)
+        return hosts
+
+    def _check_upload_hosts(self) -> None:
+        """Would the disks of an OVA get to its host? Asked right before a VM is deleted to make room for it. Every ESXi host
+        that may get the new VM must be found, and accept the connection an upload makes. With DRS that is any host that is
+        in the cluster by now, connected and not in maintenance mode: vCenter chooses, and does not know the plan's list.
+        What cannot be found out stops it like a refusal. Raises TrustError or DeploymentError.
+
+        It cannot foresee what changes after it, nor an upload address or thumbprint that differs from the inventory's."""
+        host = self.plan.host
+        if self.image.is_iso:  # goes to a datastore, and is there by now: only the place of a chosen host matters
+            if host:
+                self._hosts_by_now()
+            return
+        vcenter, why, hint, checked = self.conn.is_vcenter, [], "", 0
+        try:
+            rows = inventory.collect(self.conn, vim.HostSystem, ["name", "summary.config.sslThumbprint",
+                                                                 "runtime.connectionState", "runtime.inMaintenanceMode"],
+                                     strict=True)
+        except Exception as e:  # noqa: BLE001 - vSphere faults, a lost connection
+            raise TrustError(f"the ESXi hosts could not be read: {fault_message(e)}", hint=_UNCHECKED_HOST) from e
+        members = self._hosts_by_now()  # after the hosts: one that is added in between is then missing above, and stops it
+        hosts = {obj._moId: props for obj, props in rows}
+        named = [(props.get("name") or "").lower() for props in hosts.values()]
+        for obj in sorted([host.obj] if host else members, key=lambda h: hosts.get(h._moId, {}).get("name") or ""):
+            if len(why) == 3:  # enough to stop; each one that does not answer takes a while
+                break
+            props = hosts.get(obj._moId, {})
+            name = props.get("name")
+            if not name:
+                why.append(f"the ESXi host {host.name if host else f'{obj._moId} of {self._place()}'} was not found, "
+                           "or could not be read")
+                continue
+            if named.count(name.lower()) > 1:  # an upload goes to the name
+                why.append(f"there is more than one ESXi host {name}, so which of them an upload would reach is not known")
+                continue
+            state, maintenance = (props.get(f"runtime.{p}") for p in ("connectionState", "inMaintenanceMode"))
+            if state is None or maintenance is None:
+                why.append(f"whether the ESXi host {name} can take a VM now is not known, because its state could not be read")
+                continue
+            if state != "connected" or maintenance:
+                continue  # it gets no VM
+            checked += 1
+            try:
+                self.trust.check_upload(*((name, 443) if vcenter else (self.o.profile.host, self.o.profile.port)),
+                                        props.get("summary.config.sslThumbprint"), reporter=_reporter(self.conn))
+            except TrustError as e:
+                why.append(f"the disks could not be uploaded to the ESXi host {name} ({e.message.rstrip('.')})")
+                hint = hint or (e.hint or "")
+        if not (checked or why):
+            why.append("no ESXi host that may get the new VM is connected and out of maintenance mode")
+        if why:
+            raise TrustError("; ".join(why), hint=f"{hint} {_UNCHECKED_HOST}".strip())
+
+    def _choose_replaced_vm(self) -> None:
+        """--replace: which VM is deleted for this one? Only one of the same name in the folder this one goes to."""
+        plan = self.plan
+        named = inventory.existing_vms(self.conn, plan.dc, {plan.name}).get(plan.name, [])
+        old, why = inventory.vm_to_replace(named, plan.name, plan.folder, plan.folder_path)
+        if why:
+            plan.blockers.append(f"--replace: {why}. Choose that folder (placement.folder) or another name (vm.name).")
+            self.view.note("preflight", plan.blockers[-1], style="red")
+        if old is None:  # or deleted by someone since the inventory was read: nothing to replace
+            return
+        if not old.marked and not self.p.interactive:
+            raise PreflightError(f"--replace refuses to delete '{plan.name}' non-interactively because it was not "
+                                 "deployed by this tool.")
+        with self.p.section("Replace existing VM"):
+            if not self.p.confirm(f"Delete the existing VM '{plan.name}' ({old.where}; power off + delete from disk) "
+                                  "and re-create it?", default=False, assume=old.marked):
+                raise UserAborted("Replace declined; nothing was changed.")
+        old.freed = inventory.freed_by_deleting(self.conn, old.obj)
+        plan.replace_vm = old
+
+    def _no_room_after_replacing(self, plan: Plan) -> list[str]:
+        """The new VM would not fit even once the old one is deleted, or it is not known whether it would. Both never
+        have to fit at the same time."""
+        old, ds = plan.replace_vm, plan.datastore
+        freed = (old.freed or {}).get(getattr(ds.obj, "_moId", None), 0)
+        initial, _full = self._space_needed(plan)
+        if initial <= ds.free + freed:
+            return []
+        frees = f"deleting the existing VM frees {human_size(freed)} there" if old.freed is not None else \
+            "what deleting the existing VM frees could not be read"
+        return [f"datastore {ds.name} has {human_size(ds.free)} free and {frees}, but the new one needs about "
+                f"{human_size(initial)} right away"]
 
     SAMPLES = 8  # 1 MiB pieces compared (first, last and evenly between) to tell whether two files are the same
 
@@ -1702,7 +1930,7 @@ class Deployment:
             return
         size = img.path.stat().st_size
         try:
-            with console.status(f"Looking for {img.path.name} on the datastores..."):
+            with console.status(f"Looking for {esc(img.path.name)} on the datastores..."):
                 found = [i for i in isolib.find_isos(plan.dc) if i.size == size]
         except Exception as e:  # noqa: BLE001 - an optimisation; never block the deployment
             log.debug("search for the same ISO failed: %s", e)
@@ -1759,8 +1987,11 @@ class Deployment:
             try:
                 rejected = _rejected_security(net, [plan.dc.hosts[n].obj for n in plan.host_names
                                                     if n in plan.dc.hosts])
-            except Exception as e:  # noqa: BLE001 - informational only
+            except Exception as e:  # noqa: BLE001 - never a blocker
                 log.debug("portgroup security of %s not readable: %s", net.name, e)
+                plan.warnings.append(f"Whether network {net.name} accepts promiscuous mode, forged transmits and MAC "
+                                     f"changes, as {app.vendor} recommends, could not be read. Lab nodes cannot reach "
+                                     "outside networks without them.")
                 continue
             if rejected:
                 plan.warnings.append(
@@ -1769,16 +2000,24 @@ class Deployment:
                     "cannot reach outside networks.")
 
     def _check_static_ip(self) -> None:
-        """Is the static address already used by a running VM or an ESXi host? (DHCP is the DHCP server's job.)"""
+        """Is the static address already used by a running VM or an ESXi host? (DHCP is the DHCP server's job.) Without
+        a complete answer the VM is not deployed, also with --yes."""
         plan, v = self.plan, self.view
         net = plan.guest.network if plan.guest else None
         if not net or net.mode != "static" or not net.address or not plan.networks:
             return
         net0 = plan.networks[0][1]
         portgroup = getattr(net0, "vc_name", "") or net0.name  # VMs report vCenter's own network name
-        uses = netcheck.ip_uses(self.conn)
-        replacing = plan.name if plan.replace_vm is not None else None
+        unread: list[str] = []
+        try:
+            uses = netcheck.ip_uses(self.conn, unread)
+            problem = netcheck.unread_note(unread)
+        except DeploymentError as e:
+            uses, problem = [], e.message
+        replacing = plan.replace_vm.moid if plan.replace_vm is not None else None
         blockers, warnings = netcheck.find_conflicts(uses, net.address, portgroup, ignore_vm=replacing)
+        if problem:
+            blockers.append(netcheck.not_checked(net.address, problem))
         for b in blockers:
             plan.blockers.append(b)
             v.note("preflight", b, style="red")
@@ -1821,12 +2060,12 @@ class Deployment:
             fix, cmd = (f"Make {usable[0].name} vCenter's default key provider now", "default"), \
                 f"vmdeploy keyprovider default -p {prof} --provider {usable[0].name}"
         else:
-            fix, cmd = ("Add a Native Key Provider now (free, built into vCenter), make it the default and back it "
-                        "up", "add"), f"vmdeploy keyprovider add -p {prof}"
+            fix, cmd = ("Add a Native Key Provider now (free, built into vCenter), back it up and make it the "
+                        "default", "add"), f"vmdeploy keyprovider add -p {prof}"
         hint = (f"Set it up first, as an administrator: `{cmd}`. Then run this deployment again (your answers in a "
                 "manifest are kept). docs/windows.md explains it.")
         with p.section("Windows 11 needs a key provider"):
-            console.print(why)
+            console.print(esc(why))
             if not (p.interactive and conn.rest_credentials):
                 raise PreflightError("Windows 11 needs a usable key provider in vCenter for its virtual TPM.",
                                      hint=hint)
@@ -1870,6 +2109,10 @@ class Deployment:
             else:
                 fix = crypto.HOW_TO_ADD
             plan.blockers.append(f"{why}, but {kp.detail}. {fix}")
+        elif kp.status == "unknown" and plan.replace_vm is not None:
+            plan.blockers.append(f"Virtual TPM: {kp.detail}. If vCenter has no key provider, creating the VM fails "
+                                 f"after the existing '{plan.name}' is deleted, so it is not replaced until that is "
+                                 "known.")
         elif kp.status == "unknown":
             plan.warnings.append(f"Virtual TPM: {kp.detail}. If vCenter has no key provider, creating the VM fails "
                                  "and nothing is left behind.")
@@ -1942,8 +2185,10 @@ class Deployment:
                                         f"ISO will be copied once into {plan.iso_datastore_path.rpartition('/')[0]}/ "
                                         "by vCenter (host to host; later deployments reuse the copy once it is "
                                         "checked against the source).", style="dim")
-            missing = check_privileges(self.conn, {"datastore": ds.obj}) or {}
-            lacking = set(missing.get("datastore", []))
+            missing = check_privileges(self.conn, {"datastore": ds.obj})
+            if missing is None and not none_exposed(self.conn):
+                plan.warnings.append(f"Whether this account may copy the ISO from {img.datastore} could not be read.")
+            lacking = set((missing or {}).get("datastore", []))
             if "Datastore.Browse" in lacking:
                 plan.blockers.append(f"This account may not read datastore {img.datastore}, so the ISO cannot be used. "
                                      "An administrator can allow it with `vmdeploy access setup` (image datastores).")
@@ -1971,9 +2216,10 @@ class Deployment:
         t.add_row("[bold]Datastore", esc(plan.datastore.label()))
         t.add_row("[bold]Networks", esc(", ".join(n.name for _, n, _ in plan.networks)))
         if self.image.is_iso:
-            t.add_row("[bold]Hardware", f"{plan.guest_id}, {plan.firmware}{' + Secure Boot' if plan.secure_boot else ''}"
-                                        f", disk controller {plan.disk_controller}"
-                                        f", NIC {', '.join(sorted({a for _, _, a in plan.networks}))}"
+            t.add_row("[bold]Hardware", f"{esc(plan.guest_id)}, {plan.firmware}"
+                                        f"{' + Secure Boot' if plan.secure_boot else ''}"
+                                        f", disk controller {esc(plan.disk_controller)}"
+                                        f", NIC {esc(', '.join(sorted({a for _, _, a in plan.networks})))}"
                                         f"{', virtual TPM' if plan.vtpm else ''}"
                                         f"{', nested virtualisation' if plan.nested_hv else ''}"
                                         f"{', IOMMU' if plan.iommu else ''}")
@@ -2019,15 +2265,16 @@ class Deployment:
             "power on" if plan.power_on else "leave powered off",
             "wait for IP" if plan.wait_for_ip else "", "baseline snapshot" if plan.snapshot else "") if x))
         if plan.replace_vm is not None:
-            t.add_row("[bold red]Replace", esc(f"existing VM '{plan.name}' will be DELETED first"))
+            t.add_row("[bold red]Replace", esc(f"existing VM '{plan.name}' will be DELETED first "
+                                               f"({plan.replace_vm.where})"))
         with self.p.section("Review the plan (nothing has been changed yet)"):
             console.print(t)
             for n in plan.notes:
                 console.print(f"[dim]  i {esc(n)}")
             for w in plan.warnings:
-                console.print(f"[yellow]  ! {esc(w)}")
+                console.print(f"[yellow]  ! {esc(scrub(w))}")
             for b in plan.blockers:
-                console.print(f"[bold red]  ✖ {esc(b)}")
+                console.print(f"[bold red]  ✖ {esc(scrub(b))}")
             if plan.blockers:
                 console.print("[red]This must be fixed before deploying.[/]")
                 if not self.p.interactive:
@@ -2036,6 +2283,7 @@ class Deployment:
                                       hint="Fix the problem(s) above in the manifest or the command line, then run "
                                            "again. Nothing was changed.")
             elif not self.p.interactive:
+                self.p.require_consent("Deploying this plan")
                 return True
             options = [] if plan.blockers else [("Deploy now", "deploy")]
             options += [
@@ -2054,6 +2302,7 @@ class Deployment:
         for k in ("upload_disks", "customize", "ip", "snapshot"):
             v.skip(k, "not applicable to ISO installs")
         self._stage_iso()
+        self._replace_existing()
         self._create_iso_vm()
 
     def _stage_iso(self) -> None:
@@ -2102,9 +2351,15 @@ class Deployment:
                            networks=[(n, a) for _, n, a in plan.networks], iso_path=plan.iso_datastore_path,
                            annotation=annotation, disk_controller=plan.disk_controller, vtpm=plan.vtpm,
                            nested_hv=plan.nested_hv, iommu=plan.iommu)
-        task = plan.folder.CreateVM_Task(config=spec, pool=plan.pool, host=plan.host.obj if plan.host else None)
-        self.vm = wait_task(task, what="Create VM", on_progress=lambda f: v.update("create", fraction=f))
-        self.created = True
+        self.creating, self.vm_notes = True, annotation
+        try:
+            self.create_task = plan.folder.CreateVM_Task(config=spec, pool=plan.pool,
+                                                         host=plan.host.obj if plan.host else None)
+        except vmodl.MethodFault:
+            self.creating = False  # refused: nothing was created
+            raise
+        self._created(wait_task(self.create_task, what="Create VM",
+                                on_progress=lambda f: v.update("create", fraction=f)))
         v.done("create", f"{plan.name} ({self.vm._moId})")
         if plan.extra_disks:
             v.start("reconfigure")
@@ -2114,13 +2369,24 @@ class Deployment:
             v.done("reconfigure", "; ".join(changes))
         else:
             v.skip("reconfigure", "configured at creation")
+        self._note_origin()
+
+    def _note_origin(self) -> None:
+        """Say in the Notes which account deployed this VM: it is known by its ID only now. Not worth a failed deployment:
+        without it, `access remove` keeps the VM."""
+        try:
+            if self._origin() is None:
+                raise DeploymentError("the account, the server or the VM's ID could not be read")
+            wait_task(self.vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(annotation=self._annotation())), what="Write the VM's Notes")
+        except Exception as e:  # noqa: BLE001
+            log.warning("The VM's Notes do not say which account deployed it: %s", e, extra=FILE_ONLY)
 
     def _copy_through_pc_after(self, error: DeploymentError) -> None:
         """vCenter could not copy the ISO host to host: say why if we can tell, then (if allowed) read it through
         this computer and upload it to the VM's datastore, which reaches the same result."""
         plan, v = self.plan, self.view
         in_use = self._running_vms_using(plan.iso_copy_from)
-        why = (f" It is attached to the running VM(s) {', '.join(in_use)}, whose host may hold it locked; "
+        why = (f" The ISO is attached to the running VM(s) {', '.join(in_use)}, whose host may hold it locked; "
                "disconnecting their CD/DVD drive frees it." if in_use else "")
         v.note("upload_iso", f"vCenter could not copy the ISO: {error.message}.{why}", style="yellow")
         size = isolib._size(self.conn, plan.dc.obj, plan.iso_copy_from)
@@ -2130,7 +2396,7 @@ class Deployment:
                               "instead? (slower; the result is the same)", default=True,
                               assume=True if allowed is None else allowed, field_name="image.fallback_via_pc"):
             raise DeploymentError(f"{error.message}.{why}",
-                                  hint="Nothing was created. Copy the ISO to a datastore the target host can see "
+                                  hint="No VM was created. Copy the ISO to a datastore the target host can see "
                                        "(or choose that host), or allow the copy through this computer.") from error
         plan.iso_copy_via_pc = True
         if self._reuse_uploaded_iso_named(plan.iso_datastore_path):
@@ -2233,54 +2499,82 @@ class Deployment:
         # upload (HTTP PUT) replaces whatever has its name, and another deployment may be uploading the same ISO
         # right now, so it goes to a name of its own and then gets its name by a move that never overwrites.
         wanted = f"[{ds.name}] {folder}/{local.name}"
-        isolib.list_folder(ds.obj, ds.name, folder)  # a folder that cannot be listed stops here, before the upload
-        # Still an .iso, so `images prune` and `access audit` see it if a run is cut off; never taken for a copy.
-        own = f"{folder}/{local.stem}.vmdeploy-upload-{secrets.token_hex(4)}.iso"
+        taken = isolib.list_folder(ds.obj, ds.name, folder)  # one that cannot be listed stops here, before the upload
+        own = f"{folder}/{isolib.upload_name(local.stem, taken)}"
         dc_path = _inventory_path(plan.dc.obj, conn.content.rootFolder) if conn.is_vcenter else "ha-datacenter"
         adv = v.begin_transfer("upload_iso", f"Uploading {local.name}", size)
+        want = img.sha256 if local is img.path else self._fresh_sha.get(str(local))
+        sent, read = hashlib.sha256(), 0
         try:
             with open(local, "rb") as f:
-                upload_stream(conn.decision, "PUT", datastore_url_path(dc_path, ds.name, own), f, size,
-                              headers={"Cookie": conn.session_cookie, "Content-Type": "application/octet-stream"},
-                              progress=adv, timeout=600)
-        except BaseException:
-            # A cancelled or failed upload is deleted, with its folder if that is now empty, so it is never
-            # mistaken for a copy. Only this run's own file is touched.
-            self._delete_partial_upload(f"[{ds.name}] {own}")
+                try:
+                    upload_stream(conn.decision, "PUT", datastore_url_path(dc_path, ds.name, own), f, size,
+                                  headers={"Cookie": conn.session_cookie, "Content-Type": "application/octet-stream"},
+                                  progress=adv, timeout=600, digest=sent)
+                finally:
+                    read = f.tell()  # the server can have no more of it than this
+            if want and sent.hexdigest() != norm_sha256(want):  # changed or replaced since it was checked
+                raise ChecksumMismatch(f"{local} was changed after its SHA-256 was checked, so what was uploaded is not "
+                                       "the image of this plan.",
+                                       hint="No VM was created. Make sure that nothing else writes the file, then run the "
+                                            "deployment again.")
+            try:
+                plan.iso_datastore_path = isolib.place_upload(conn, plan.dc.obj, ds.obj, f"[{ds.name}] {own}", wanted)
+            except VmDeployError as e:
+                # The upload is complete under a name no other deployment uses: keep it rather than upload it again.
+                plan.iso_datastore_path = f"[{ds.name}] {own}"
+                log.warning("could not name the upload %s (%s); used as it is", own, e.message)
+                v.note("upload_iso", f"Could not give the upload its name ({e.message}); the VM uses it as {own}.",
+                       style="yellow")
+        except BaseException as e:
+            self._clean_up_upload(e, f"[{ds.name}] {own}", read)
             raise
-        try:
-            plan.iso_datastore_path = isolib.place_upload(conn, plan.dc.obj, ds.obj, f"[{ds.name}] {own}", wanted)
-        except VmDeployError as e:
-            # The upload is complete under a name no other deployment uses: keep it rather than upload it again.
-            plan.iso_datastore_path = f"[{ds.name}] {own}"
-            log.warning("could not name the upload %s (%s); used as it is", own, e.message)
-            v.note("upload_iso", f"Could not give the upload its name ({e.message}); the VM uses it as {own}.",
-                   style="yellow")
         v.done("upload_iso", plan.iso_datastore_path)
 
-    def _delete_partial_upload(self, full: str) -> None:
-        from . import isocopies
+    UPLOAD_CLEAN_UP_S = 60  # how long to try to delete what a failed ISO upload left: the host can hold the file for a moment
 
-        deadline = time.monotonic() + 60  # the host may hold the file briefly after the connection drops
+    def _clean_up_upload(self, failure: BaseException, full: str, read: int) -> None:
+        """An ISO upload broke off, or what was sent is not the image: delete the file at `full`, its temporary name, and
+        nothing else. The server deletes whatever has that path by then, and the random name does not prove whose file it is.
+        So each try looks first. A file that is larger than the `read` bytes that this run can have sent, or smaller than at
+        the look before, is not this upload, or not any more. It stays, and so does one that cannot be looked for. (Its date
+        says nothing: the host may still be writing it.) What is left, or may be, is said: an error of vmdeploy's own gets it
+        into its message; for anything else (Ctrl+C) it is on the screen."""
+        ds_name, path = isolib.split(full)
+        folder, _, fname = path.rpartition("/")
+        unknown = f"Whether an unfinished upload is left at {full} could not be found out"
+        left, before, deadline = unknown, 0, time.monotonic() + self.UPLOAD_CLEAN_UP_S
         try:
-            with self._status(f"Deleting the partly uploaded {esc(full)}..."):
+            with self._status(f"Deleting the failed upload {esc(full)} (Ctrl+C to skip)..."):
                 while True:
+                    left = unknown
+                    size = isolib.list_folder(self.plan.datastore.obj, ds_name, folder).get(fname)
+                    if size is None:  # nothing was written, or it is gone
+                        left = ""
+                        break
+                    if not before <= size <= read:
+                        log.warning("%s has %s bytes; %s at the look before, %s can have been sent", full, size, before, read)
+                        left = f"The file at {full} does not fit what was uploaded, so it was not deleted: find out whose it is"
+                        break
+                    before = size
                     try:
-                        isocopies.delete(self.conn, self.inv, full, self.plan.dc.name)
-                        self._say(f"[green]Deleted the partly uploaded ISO {esc(full)}.[/]")
-                        return
-                    except Exception as e:  # noqa: BLE001
-                        ds_name, path = isolib.split(full)
-                        folder, _, fname = path.rpartition("/")
-                        if isolib._size_on(self.plan.datastore.obj, ds_name, folder, fname) is None:
-                            return  # nothing there (the upload never started writing)
+                        wait_task(self.conn.content.fileManager.DeleteDatastoreFile_Task(
+                            name=full, datacenter=self.plan.dc.obj), what="Delete the failed upload")
+                        left = ""
+                        log.info("Deleted the failed upload %s", full, extra=FILE_ONLY)
+                        self._say(f"[green]Deleted the failed upload {esc(full)}.[/]")
+                        break
+                    except Exception:  # noqa: BLE001 - e.g. the host still holds it
+                        left = f"What was uploaded is left at {full}: delete it with `vmdeploy images prune`"
                         if time.monotonic() >= deadline:
-                            raise e
+                            raise
                         time.sleep(5)
-        except BaseException as e:  # noqa: BLE001 - never mask the original failure
-            log.warning("could not delete the partial upload %s: %s", full, e)
-            self._say(f"[yellow]The partly uploaded ISO {esc(full)} may be left on the datastore; "
-                          "`vmdeploy images prune` deletes it.[/]")
+        except BaseException as e:  # noqa: BLE001 - also Ctrl+C again: never mask the original failure
+            log.warning("could not clean up the failed upload %s: %s", full, str(e) or type(e).__name__)
+        if left and isinstance(failure, VmDeployError):
+            failure.add(left)
+        elif left:
+            self._say(f"[yellow]{esc(left)}.[/]")
 
     # ================================================================================== OVA pipeline
     def _deploy_ova(self) -> None:
@@ -2315,24 +2609,8 @@ class Deployment:
         # resizing over a direct connection).
         sized = size_import_spec(result.importSpec, cpu=plan.cpu, cores_per_socket=plan.cores_per_socket,
                                  memory_mb=plan.memory_mb, disk_gb=self._disk_growth(plan) if conn.managed_by else None)
-        v.update("create", "creating VM objects")
-        lease = plan.pool.ImportVApp(spec=result.importSpec, folder=plan.folder,
-                                     host=plan.host.obj if plan.host else None)
-        while lease.state == vim.HttpNfcLease.State.initializing:
-            time.sleep(0.5)
-        if lease.state == vim.HttpNfcLease.State.error:
-            raise DeploymentError(f"vCenter could not create the VM: {getattr(lease.error, 'msg', lease.error)}")
-        entity = lease.info.entity
-        # The lease reports the entity as a generic ManagedEntity reference; bind it as a VirtualMachine.
-        self.vm = entity if isinstance(entity, vim.VirtualMachine) else vim.VirtualMachine(entity._moId, entity._stub)
-        self.created = True
-        try:  # the folder this import made, so an aborted import can be cleaned up completely
-            self.vm_dir = self.vm.config.files.vmPathName.rsplit("/", 1)[0]
-        except Exception as e:  # noqa: BLE001
-            log.debug("could not read the new VM's folder: %s", e)
-        v.done("create", f"{plan.name} ({self.vm._moId})")
-
-        self._upload_disks(lease, result.fileItem or [])
+        self._replace_existing()  # vCenter accepted the image and the settings: nothing left to check before it
+        self._import_package(result)
 
         # Reconfigure
         v.start("reconfigure")
@@ -2344,7 +2622,7 @@ class Deployment:
         extra = None
         if plan.guest and plan.guest_route == "guestinfo":
             # DHCP written for the identifier only: bound to NIC 1, so other adapters keep the image's behaviour
-            mac = self._nic1_mac_or_none(plan) if ci.sets_dhcp_identifier(plan.guest) else None
+            mac = self._nic1_mac_or_none(plan) if ci.writes_dhcp(plan.guest) else None
             extra = ci.guestinfo_extra_config(user_data, ci.render_metadata(plan.guest.hostname, plan.guest, mac=mac))
         # Images without a NetworkSection have no NIC to map; add the requested NICs instead.
         new_nics = [(net, adapter) for ovf, net, adapter in plan.networks if not ovf] if not info.networks else []
@@ -2366,7 +2644,7 @@ class Deployment:
 
         if plan.guest and plan.guest.network and plan.guest.network.mode == "static" and len(plan.networks) > 1:
             self._bind_static_address_to_nic1(plan, user_data, info)
-        if plan.guest and plan.guest_route == "ovf" and ci.sets_dhcp_identifier(plan.guest):
+        if plan.guest and plan.guest_route == "ovf" and ci.writes_dhcp(plan.guest):
             self._set_ovf_network_config(plan)
 
         if plan.guest:
@@ -2374,6 +2652,66 @@ class Deployment:
                                 f"(hostname {plan.guest.hostname or 'from the image'}, user {plan.guest.username})")
         else:
             v.skip("customize", "not requested" if not info.has_cloud_init_properties else "skipped by user")
+
+    def _import_package(self, result) -> None:
+        """Create the VM from vCenter's import spec and upload its disks. Interrupted anywhere in between, the import
+        is given up, so that vCenter removes the VM it made."""
+        plan, v = self.plan, self.view
+        v.update("create", "creating VM objects")
+        self.creating, self.vm_notes = True, self._annotation()
+        config = getattr(result.importSpec, "configSpec", None)
+        if config is not None:  # marked as vmdeploy's from the start, not only once its disks are uploaded
+            config.annotation = self.vm_notes
+        try:
+            self.lease = lease = plan.pool.ImportVApp(spec=result.importSpec, folder=plan.folder,
+                                                      host=plan.host.obj if plan.host else None)
+        except vmodl.MethodFault:
+            self.creating = False  # refused: nothing was created
+            raise
+        try:
+            while lease.state == vim.HttpNfcLease.State.initializing:
+                v.update("create")  # a cancelled batch stops here
+                time.sleep(0.5)
+            if lease.state == vim.HttpNfcLease.State.error:
+                self.creating, self.lease = False, None
+                raise DeploymentError(f"vCenter could not create the VM: {getattr(lease.error, 'msg', lease.error)}")
+            self._imported(lease.info.entity)
+            v.done("create", f"{plan.name} ({self.vm._moId})")
+            self._upload_disks(lease, result.fileItem or [])
+        except BaseException as e:
+            self._abort_import(e)
+            raise
+
+    def _imported(self, entity) -> None:
+        """The import lease says which VM it makes."""
+        self._created(_as_vm(entity))
+        try:  # the folder this import made: vCenter leaves it on the datastore when the import is aborted
+            self.vm_dir = self.vm.config.files.vmPathName.rsplit("/", 1)[0]
+        except Exception as e:  # noqa: BLE001
+            log.debug("could not read the new VM's folder: %s", e)
+
+    def _abort_import(self, exc: BaseException) -> None:
+        """Give up an import that is not complete. A lease that is still being set up cannot say which VM it makes
+        yet, so it gets a moment for that (a second Ctrl+C skips the wait)."""
+        lease, self.lease = self.lease, None
+        if lease is None:  # complete, or refused by vCenter
+            return
+        try:
+            deadline = time.monotonic() + self.CREATE_SETTLE_S
+            while lease.state == vim.HttpNfcLease.State.initializing and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if lease.state == vim.HttpNfcLease.State.error:
+                self.creating = False  # nothing was created
+            elif self.vm is None:
+                self._imported(lease.info.entity)
+        except BaseException as e:  # noqa: BLE001 - never hide why the import is given up
+            log.debug("could not read the import's state: %s", e)
+        try:
+            lease.HttpNfcLeaseAbort(vmodl_fault(str(exc)))
+        except Exception as e:  # noqa: BLE001
+            log.debug("lease abort failed: %s", e)
+        # vCenter removes the VM when an import lease is aborted; the clean-up checks that it really went.
+        self.aborted_vm, self.vm, self.created = self.vm, None, False
 
     def _nic1_mac(self, plan: Plan) -> str | None:
         """MAC address of the adapter on the first chosen network (the lowest device key if several are)."""
@@ -2554,14 +2892,20 @@ class Deployment:
                     host, port = self.o.profile.host, url.port or self.o.profile.port
                 else:
                     host, port = url.hostname, url.port or 443
-                decision = self.trust.vouch(host, port, getattr(dev, "sslThumbprint", None))
+                here = (host, port) == (self.o.profile.host, self.o.profile.port)
+                # vCenter's word for the host. An ESXi host signed in to directly is accepted as at the sign-in (nobody else
+                # vouches for it), but what its lease says must fit the certificate it presents.
+                decision = self.trust.vouch(
+                    host, port, getattr(dev, "sslThumbprint", None), reporter=_reporter(conn),
+                    vcenter=f"{self.o.profile.host}:{self.o.profile.port}" if conn.is_vcenter else None,
+                    manages=lambda h: inventory.lists_host(conn, h))
                 if fi.create:  # non-disk files (e.g. ISO, NVRAM)
                     method, headers = "PUT", {"Overwrite": "t", "Content-Type": "application/octet-stream"}
                 else:
                     method, headers = "POST", {"Content-Type": "application/x-vnd.vmware-streamVmdk"}
                 # The NFC URL carries its own lease ticket. The vCenter session cookie is only sent back to the
                 # server we signed in to (standalone ESXi), never to another host.
-                if (host, port) == (self.o.profile.host, self.o.profile.port):
+                if here:
                     headers["Cookie"] = conn.session_cookie
                 path = url.path + (f"?{url.query}" if url.query else "")
                 expected = manifest.get(fi.path) or manifest.get(fi.path.rsplit("/", 1)[-1])
@@ -2580,15 +2924,9 @@ class Deployment:
             stop.set()
             lease.HttpNfcLeaseProgress(100)
             lease.HttpNfcLeaseComplete()
-        except BaseException as e:
+            self.lease = None  # complete: from here on the VM is deleted like any other, not by aborting the import
+        finally:
             stop.set()
-            try:
-                lease.HttpNfcLeaseAbort(vmodl_fault(str(e)))
-            except Exception as ae:  # noqa: BLE001
-                log.debug("lease abort failed: %s", ae)
-            # vCenter removes the VM when an import lease is aborted; the clean-up checks that it really went.
-            self.aborted_vm, self.vm, self.created = self.vm, None, False
-            raise
         if not manifest:
             v.done("upload_disks", f"{human_size(all_bytes)} uploaded")
         elif unchecked:  # the .mf does not list every file: say exactly what was not checked
@@ -2636,7 +2974,7 @@ class Deployment:
                 v.note("ip", f"The address changed to {latest} after it was first reported ({ip}).", style="yellow")
                 ip = latest
             if not (plan.guest and plan.guest.network and plan.guest.network.mode == "static"):
-                mac = self._nic1_mac_or_none(plan) if ci.sets_dhcp_identifier(plan.guest) else None
+                mac = self._nic1_mac_or_none(plan) if ci.writes_dhcp(plan.guest) else None
                 v.note("ip", "Assigned by DHCP: it can change later. Reserve it on your DHCP server for a fixed "
                              "address" + (f" (MAC address {mac})." if mac else "."), style="dim")
 
@@ -2650,14 +2988,17 @@ class Deployment:
             v.skip("snapshot", "not requested")
 
         self.summary = {
-            "vm": plan.name, "moid": vm._moId, "datacenter": plan.dc.name, "target": self._target_label(),
+            "vm": plan.name, "moid": vm._moId, "instance_uuid": self.vm_uuid,
+            "replaced": plan.replace_vm.moid if plan.replace_vm is not None else None,
+            "datacenter": plan.dc.name, "target": self._target_label(),
             "datastore": plan.datastore.name, "networks": [n.name for _, n, _ in plan.networks],
             "cpu": plan.cpu, "memory_mb": plan.memory_mb, "disk_gb": plan.disk_gb, "ip": ip,
             "compatibility": plan.hardware_version,
             "powered_on": plan.power_on, "iso_install": self.image.is_iso,
             "windows": isolib.is_windows(plan.guest_id), "vtpm": plan.vtpm,
             "image": self.image.display, "image_sha256": self.image.sha256,
-            "console_url": self._console_url(vm), "on_esxi": not self.conn.is_vcenter, "warnings": plan.warnings,
+            "console_url": self._console_url(vm), "on_esxi": not self.conn.is_vcenter,
+            "warnings": [scrub(w) for w in plan.warnings],
             "guest_user": plan.guest.username if plan.guest else None,
             "timings_s": self.view.timings(),  # working time per step (answers excluded); total added at the end
         }
@@ -2720,7 +3061,19 @@ class Deployment:
         # can see the VM in vCenter. The SHA-256 identifies the file.
         img = self.image
         image = f"{img.path.name} (local file)" if img.source_kind == "local" and img.path else img.display
-        return vmnotes.build(self.m.vm.notes, image, img.sha256)
+        return vmnotes.build(self.m.vm.notes, image, img.sha256, self.batch_id, self._origin())
+
+    def _origin(self) -> tuple[str, str, str] | None:
+        """Who deploys this VM, for its Notes: the account as the server names it, the server and the VM's instance UUID. None
+        before the VM exists, or when one of them cannot be read: `access remove` needs all of them."""
+        if not self.vm_uuid:
+            return None
+        try:
+            found = self.conn.content.sessionManager.currentSession.userName, inventory.server_uuid(self.conn), self.vm_uuid
+        except Exception as e:  # noqa: BLE001 - never fails the deployment
+            log.debug("could not read who is signed in: %s", e)
+            return None
+        return found if all(isinstance(x, str) and x for x in found) else None
 
     def _console_url(self, vm) -> str:
         prof = self.o.profile
@@ -2732,7 +3085,126 @@ class Deployment:
             return f"https://{host}/ui/app/vm;nav=v/urn:vmomi:VirtualMachine:{vm._moId}:{uuid}/summary"
         return f"https://{host}/ui/#/host/vms/{vm._moId}"
 
+    # ================================================================================== replacing a VM
+    def _replace_existing(self) -> None:
+        """Delete the VM this one replaces: the last step before the new one is created, once the image, the ISO and
+        the settings are known to be good, so that a failure before it costs nothing. The confirmation may be long
+        ago (questions, uploads, other VMs of a batch): the VM and the account's rights are checked again first."""
+        plan, old = self.plan, self.plan.replace_vm
+        if old is None or self.replaced:
+            return
+        self.view.start("create", f"checking the existing VM '{plan.name}' again (replace)")
+        # The hosts' certificates first: that may take a while, and the VM is to be looked at right before it is deleted.
+        hint = None
+        try:
+            self._check_upload_hosts()
+            why = inventory.changed_since_read(self.conn, old)
+        except (TrustError, DeploymentError) as e:
+            why, hint = e.message, e.hint
+        if why is None:
+            targets = privilege_targets(plan)
+            why = "; ".join(replace_problems(self.conn, old.obj, targets, iso=self.image.is_iso,
+                                             missing=check_privileges(self.conn, targets)))
+        if why:
+            raise DeploymentError(f"The existing VM '{plan.name}' ({old.where}) was not replaced: {why.rstrip('.')}. It was not "
+                                  "touched, and no new VM was created.", hint=hint)
+        self.view.update("create", f"deleting the existing VM '{plan.name}' (replace)")
+        log.info("Replacing VM %s (%s)", plan.name, old.where)
+        self.replaced = "unfinished"
+        try:
+            self._destroy(old.obj, f"existing VM '{plan.name}' (replace)")
+        except BaseException:
+            if _vm_gone(old.obj):  # the answer was lost, not the deletion
+                self.replaced = "deleted"
+            raise
+        self.replaced = "deleted"
+
+    def _report_replaced(self) -> None:
+        """After a failure: say what became of the VM that was to be replaced. It is never "nothing was changed"."""
+        if self.replaced is None or self.vm_ready:
+            return
+        old = self.plan.replace_vm
+        who = esc(f"'{old.name}' ({old.where})")
+        if self.replaced == "deleted":
+            log.warning("%s was already deleted when the deployment that replaces it failed", old.name)
+            self._say(f"[bold red]The existing VM {who} was already deleted, with its disks, and vmdeploy cannot bring "
+                      "it back. Run the deployment again to create the new one, or restore the old one from a "
+                      "backup.[/]")
+        else:
+            log.warning("Deleting %s, to replace it, did not finish", old.name)
+            self._say(f"[bold red]Deleting the existing VM {who} did not finish: it may be powered off, or being "
+                      "deleted. Check it in vCenter before you run this again.[/]")
+
     # ================================================================================== cleanup
+    CREATE_SETTLE_S = 60  # how long an interrupted creation gets to say what became of the VM
+
+    def _created(self, vm) -> None:
+        """The new VM exists: from here on it is cleaned up, kept or reported by its ID, whatever happens."""
+        self.vm, self.created, self.creating = vm, True, False
+        self.vm_id = vm._moId
+        try:
+            self.vm_uuid = inventory.vm_properties_of(self.conn, vm, ["config.instanceUuid"]).get("config.instanceUuid")
+        except Exception as e:  # noqa: BLE001 - never fails the deployment; its ID identifies it too
+            log.debug("could not read the new VM's instance UUID: %s", e)
+
+    def _clean_up(self, exc: BaseException) -> None:
+        """After a failure or Ctrl+C: find out what exists, delete or keep it, and say what is left."""
+        try:
+            with contextlib.suppress(KeyboardInterrupt):  # a second Ctrl+C ends the search, not the clean-up
+                self._settle_creation()
+            self._cleanup_after_failure(exc)
+        finally:
+            self._report_replaced()
+
+    def _settle_creation(self) -> None:
+        """The run was interrupted (Ctrl+C, a lost connection) after the VM was asked for and before the server's
+        answer arrived. Find out what became of it, so it is cleaned up like any other half-built VM; if that is not
+        possible, say so."""
+        if not self.creating or self.conn is None:
+            return
+        self.creating = False
+        name = self.plan.name
+        try:
+            vm, known = self._creation_outcome()
+            if not known:
+                with self._status(f"Checking whether '{esc(name)}' was created (Ctrl+C to skip)..."):
+                    deadline = time.monotonic() + self.CREATE_SETTLE_S
+                    while not known and time.monotonic() < deadline:
+                        time.sleep(2)
+                        vm, known = self._creation_outcome()
+        except KeyboardInterrupt:
+            vm, known = None, False
+        if vm is not None:
+            self._created(vm)
+        elif not known:
+            self.unconfirmed = True
+            log.warning("could not find out whether %s was created", name)
+            self._say(f"[red]Whether '{esc(name)}' was created could not be found out. Look for it with `vmdeploy list` "
+                      f"(folder {esc(self.plan.folder_path)}) and delete it with `vmdeploy destroy`.[/]")
+
+    def _creation_outcome(self) -> tuple[object, bool]:
+        """(the VM that was created or None, whether the server said so). A task still running is asked to stop."""
+        try:
+            if self.create_task is not None:
+                info = task_info(self.create_task)
+                if info.state == vim.TaskInfo.State.success:
+                    return info.result, True
+                if info.state == vim.TaskInfo.State.error:
+                    return None, True
+                try:
+                    self.create_task.CancelTask()
+                except Exception as e:  # noqa: BLE001 - not every server lets this task be cancelled: it finishes
+                    log.debug("could not cancel the creation: %s", e)
+                return None, False
+            # The request itself was interrupted: no task or lease to ask. The VM is recognised by its Notes, which
+            # hold the time this run wrote; one of the same name with other Notes is somebody else's.
+            for vm, props in inventory.vm_properties(self.conn, ["name", "config.annotation"], root=self.plan.folder):
+                if props.get("name") == self.plan.name and props.get("config.annotation") == self.vm_notes:
+                    return vm, True
+        except Exception as e:  # noqa: BLE001 - e.g. the connection is still down: tried again
+            log.debug("could not read what became of the creation: %s", e)
+        return None, False
+
     def _destroy(self, vm, what: str) -> None:
         from .access import delete_vm
 
@@ -2744,87 +3216,73 @@ class Deployment:
     IMPORT_ABORT_WAIT_S = 60  # how long vCenter gets to remove an aborted import's VM before vmdeploy deletes it
 
     def _confirm_import_removed(self, vm) -> None:
-        """After an aborted import vCenter deletes the partial VM itself; check it did, and delete it if not."""
+        """After an aborted import vCenter deletes the partial VM itself; check it did, and delete it if not. What is
+        still there, or may be, is said: the VM, and its folder on the datastore, which vCenter leaves."""
         name = getattr(self.plan, "name", "the VM")
-        deadline = time.monotonic() + self.IMPORT_ABORT_WAIT_S
-        with self._status(f"Waiting for vCenter to remove the partially created VM '{name}'..."):
-            while time.monotonic() < deadline:
-                if _vm_gone(vm):
-                    folder = self._delete_import_folder()
-                    if folder == "failed":
-                        self._say(f"[yellow]The upload was stopped and vCenter removed the partially created VM "
-                                      f"'{name}', but its folder {esc(self.vm_dir)} could not be deleted. Delete it in "
-                                      "the vSphere Client (datastore Files tab).[/]")
-                    else:
-                        self._say(f"[green]The upload was stopped and the partially created VM '{name}' was "
-                                      "removed" + (" (vCenter removed the VM; vmdeploy deleted its folder)"
-                                                   if folder == "deleted" else "") + ". Nothing is left behind.")
-                    return
-                time.sleep(2)
-        log.warning("vCenter did not remove %s after the aborted import; deleting it", name)
+        shown = esc(name)
+        folder = self.vm_dir or f"on {self.plan.datastore.display_name}"
+        self.folder_left = {"path": self.vm_dir, "outcome": "unknown"}  # until it is known to be gone
+        gone, deadline = False, time.monotonic() + self.IMPORT_ABORT_WAIT_S
         try:
-            self._destroy(vm, f"partially created VM '{name}'")
-            self._say(f"[green]Removed the partially created VM '{name}'.")
-        except BaseException as e:  # noqa: BLE001 - never mask the original failure
+            with self._status(f"Waiting for vCenter to remove the partially created VM '{shown}'..."):
+                while time.monotonic() < deadline and not (gone := _vm_gone(vm)):
+                    time.sleep(2)
+        except KeyboardInterrupt:  # a second Ctrl+C ends the wait
             self.cleanup_failed = True
-            self._say(f"[red]Could not remove '{name}' automatically: {e}. Remove it with `vmdeploy destroy "
-                          f"{name}`.")
-
-    # The host can hold the half-written disk open for minutes after an abort (seen in the lab: ~2.5 min for a
-    # 300 GB ISE disk), so the folder delete is retried this long. A second Ctrl+C skips the wait.
-    IMPORT_FOLDER_RETRY_S = 300
-
-    def _delete_import_folder(self) -> str:
-        """vCenter unregisters an aborted import's VM but leaves its folder on the datastore. That folder was made by
-        this import (vCenter picks a new folder name if one already exists), so it is deleted. Right after the abort
-        the host may still hold its files (CannotDeleteFile), so the delete is retried for a while.
-        Returns "deleted", "none" (no folder left) or "failed"."""
-        if not self.vm_dir or self.plan is None:
-            return "none"
-        try:
-            ds_name, path = isolib.split(self.vm_dir)
-        except ValueError:
-            return "none"
-        if not path or "/" in path.strip("/"):
-            return "none"  # only a top-level VM folder, never a datastore root or anything deeper
-        base = path.strip("/")
-        if not self._folder_exists(ds_name, base):
-            return "none"
-        deadline = time.monotonic() + self.IMPORT_FOLDER_RETRY_S
-        try:
-            with self._status(f"Deleting the folder {esc(self.vm_dir)}: the host may take a few minutes to release "
-                                "the disk (Ctrl+C to skip and delete it yourself later)..."):
-                return self._retry_folder_delete(ds_name, base, deadline)
-        except KeyboardInterrupt:
-            log.warning("folder delete of %s skipped by Ctrl+C", self.vm_dir)
-            return "failed"
-
-    def _retry_folder_delete(self, ds_name: str, base: str, deadline: float) -> str:
-        last = None
-        while True:
+            self._say(f"[red]Whether vCenter removed the partially created VM '{shown}' could not be found out. Look "
+                      f"for it with `vmdeploy list` (folder {esc(self.plan.folder_path)}) and delete it with `vmdeploy "
+                      f"destroy`. If it is gone, look for its folder {esc(folder)} in the vSphere Client (datastore "
+                      "Files tab).[/]")
+            return
+        if not gone:
+            log.warning("vCenter did not remove %s after the aborted import; deleting it", name)
             try:
-                wait_task(self.conn.content.fileManager.DeleteDatastoreFile_Task(name=self.vm_dir,
-                                                                                 datacenter=self.plan.dc.obj),
-                          what="Delete the aborted import's folder")
-                return "deleted"
-            except Exception as e:  # noqa: BLE001 - retried, then reported; never masks the cancel
-                last = e
-                if not self._folder_exists(ds_name, base):
-                    return "deleted"  # gone after all (deleted by the host or vCenter meanwhile)
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(5)
-        log.warning("could not delete %s after the aborted import: %s", self.vm_dir, last)
-        return "failed"
+                self._destroy(vm, f"partially created VM '{name}'")
+                self.folder_left = None  # deleted with the VM
+                self._say(f"[green]Removed the partially created VM '{shown}'.")
+                return
+            except BaseException as e:  # noqa: BLE001 - never mask the original failure
+                with contextlib.suppress(KeyboardInterrupt):
+                    gone = _vm_gone(vm)  # by vCenter, right before: then only its folder is left
+                if not gone:
+                    self.cleanup_failed = True
+                    self._say(f"[red]Could not remove '{shown}' automatically: {_why(e)}. Remove it with `vmdeploy "
+                              f"destroy {shown}`. If it is gone, look for its folder {esc(folder)} in the vSphere "
+                              "Client (datastore Files tab).")
+                    return
+        there = self._import_folder_there()
+        if there is False:
+            self.folder_left = None
+            self._say(f"[green]The upload was stopped and the partially created VM '{shown}' was removed. Nothing is "
+                      "left behind.")
+            return
+        self.folder_left["outcome"] = "left" if there else "unknown"
+        log.warning("the folder %s of the aborted import %s", folder,
+                    "is still there" if there else "could not be looked for")
+        self._say(f"[yellow]The upload was stopped and vCenter removed the partially created VM '{shown}', but "
+                  + (f"its folder {esc(folder)} is still on the datastore. Check that no VM uses it, then delete it"
+                     if there else
+                     f"whether its folder {esc(folder)} is still there could not be found out. Look for it")
+                  + " in the vSphere Client (datastore Files tab).[/]")
 
-    def _folder_exists(self, ds_name: str, name: str) -> bool:
-        spec = vim.host.DatastoreBrowser.SearchSpec(matchPattern=[name])
+    def _import_folder_there(self) -> bool | None:
+        """Is the folder of an aborted import's VM still on the datastore? vCenter leaves it when it removes the VM.
+        It is looked for, never deleted: vSphere deletes a folder by its path, with everything in it, and once this one
+        is gone, another VM can have that path. Looking again right before would not rule that out.
+        None: it could not be looked for (its path is not known or not one at the top of the datastore, the connection
+        is down, the account may not browse the datastore, or Ctrl+C)."""
         try:
+            ds_name, path = isolib.split(self.vm_dir or "")
+            name = path.strip("/")
+            if not name or "/" in name:
+                return None
+            spec = vim.host.DatastoreBrowser.SearchSpec(matchPattern=[name])
             res = wait_task(self.plan.datastore.obj.browser.SearchDatastore_Task(datastorePath=f"[{ds_name}]",
                                                                                  searchSpec=spec), what="search")
             return any(f.path.rstrip("/") == name for f in (res.file if res else None) or [])
-        except Exception:  # noqa: BLE001
-            return False
+        except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - said by the caller; never masks the failure
+            log.debug("could not look for the folder %s: %s", self.vm_dir, e)
+            return None
 
     def _cleanup_after_failure(self, exc: BaseException) -> None:
         if self.aborted_vm is not None and self.conn is not None:
@@ -2833,8 +3291,9 @@ class Deployment:
         if not (self.created and self.vm is not None and self.conn is not None):
             return
         name = getattr(self.plan, "name", "the VM")
+        shown = esc(name)
         if self.vm_ready:
-            self._say(f"[yellow]'{name}' was fully created before the failure, so it has been kept. Review it in "
+            self._say(f"[yellow]'{shown}' was fully created before the failure, so it has been kept. Review it in "
                       "vCenter, or remove it with `vmdeploy destroy`.[/]")
             return
         try:
@@ -2847,14 +3306,37 @@ class Deployment:
             elif self.p.interactive:
                 keep = not self.p.confirm(f"Cancelled. Delete the partially created VM '{name}'?", default=True)
             if keep:
-                self._say(f"[yellow]Left '{name}' in place for troubleshooting.")
+                self._say(f"[yellow]Left '{shown}' in place for troubleshooting.")
                 return
             self._destroy(self.vm, f"partially created VM '{name}'")
-            self._say(f"[green]Removed the partially created VM '{name}'.")
+            self._say(f"[green]Removed the partially created VM '{shown}'.")
         except BaseException as e:  # noqa: BLE001 - never mask the original failure
             log.warning("cleanup failed: %s", e)
             self.cleanup_failed = True
-            self._say(f"[red]Could not remove '{name}' automatically: {e}. Remove it manually.")
+            self._say(f"[red]Could not remove '{shown}' automatically: {_why(e)}. Remove it manually.")
+
+
+def _why(e: BaseException) -> str:
+    """An error's text inside a sentence of markup: escaped ("[datastore1] web01" is not a style), without secrets, and without a
+    full stop of its own. An interruption (Ctrl+C) has no text."""
+    return esc(scrub(getattr(e, "message", None) or getattr(e, "msg", None) or str(e) or
+                     ("interrupted" if isinstance(e, KeyboardInterrupt) else type(e).__name__)).removesuffix("."))
+
+
+def _as_vm(entity):
+    """An import lease reports the VM as a generic ManagedEntity reference; bound as a VirtualMachine."""
+    return entity if isinstance(entity, vim.VirtualMachine) else vim.VirtualMachine(entity._moId, entity._stub)
+
+
+def privilege_targets(plan) -> dict[str, object]:
+    """What deploying this plan needs privileges on (privileges.check)."""
+    targets = {"folder": plan.folder, "resource_pool": plan.pool, "datastore": plan.datastore.obj,
+               "network": plan.networks[0][1].obj if plan.networks else None, "virtual_machine": plan.folder}
+    if plan.compat_upgrade:
+        targets["compatibility_upgrade"] = plan.folder
+    if plan.vtpm:
+        targets["vtpm"] = plan.folder
+    return targets
 
 
 def _on_standalone_host(plan) -> bool:

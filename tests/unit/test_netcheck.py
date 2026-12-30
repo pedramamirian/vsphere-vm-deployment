@@ -100,8 +100,14 @@ def test_free_address_in_the_right_subnet_is_clean():
 
 
 def test_replaced_vm_is_ignored():
-    blockers, _ = find_conflicts(LAB, "198.51.100.214/24", "VM-LAN", ignore_vm="vmdeploy-test-ubuntu01")
+    """The replaced VM only: another folder may hold a VM of the same name, which keeps its address."""
+    def used_by(vm_id):
+        return [IpUse("198.51.100.214", 24, "VM 'web01'", "VM-LAN", "192.0.2.10", vm_id)]
+
+    blockers, _ = find_conflicts(LAB[1:] + used_by("vm-1"), "198.51.100.214/24", "VM-LAN", ignore_vm="vm-1")
     assert blockers == []
+    blockers, _ = find_conflicts(LAB[1:] + used_by("vm-2"), "198.51.100.214/24", "VM-LAN", ignore_vm="vm-1")
+    assert "already used by VM 'web01'" in blockers[0]
 
 
 def test_vm_names_are_shown_as_typed_in_vcenter(monkeypatch):
@@ -114,7 +120,7 @@ def test_vm_names_are_shown_as_typed_in_vcenter(monkeypatch):
     vm = SimpleNamespace(_moId="vm-1")
     nic = SimpleNamespace(network="VM-LAN", ipAddress=["192.0.2.40"], ipConfig=None)
 
-    def fake_collect(conn, kind, paths, root=None, strict=False):
+    def fake_collect(conn, kind, paths, root=None, strict=False, refused=None):
         # the read of the VMs' addresses (not tested by "guest.net": code scanning took it for a web domain)
         if "runtime.powerState" in paths:
             return [(vm, {"name": "App%2fDB 100%25", "guest.net": [nic], "runtime.host": None,

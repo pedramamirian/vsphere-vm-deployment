@@ -1,6 +1,7 @@
 """Small deploy helpers found during real-environment testing."""
 
 import pytest
+from terminal import picked
 
 from vsphere_vm_deployment.deploy import explain_import_warning, suggest_vm_name
 
@@ -332,8 +333,8 @@ def test_a_password_the_image_refuses_is_not_shown_back(monkeypatch):
     from vsphere_vm_deployment.manifest import OvfSpec
     from vsphere_vm_deployment.ovf import OvfProperty
 
-    monkeypatch.setattr(logsetup, "_runtime_secrets", set())  # this test's values stay out of the others' logs
     for key, password, hint in (("admin_password", True, None), ("site", False, "Given: 'east-01'.")):
+        monkeypatch.setattr(logsetup, "_runtime_secrets", set())  # the same text is a password only the first time
         pr = OvfProperty(key=key, type="string", default="", label=key, description="", user_configurable=True,
                          password=password, qualifiers="MinLen(12)")
         fake = NS(pkg=NS(info=NS(properties=[pr], has_cloud_init_properties=False)),
@@ -357,7 +358,7 @@ def _eula_fake(monkeypatch, tmp_path, answers):
 
     def ask(q, *a, **k):
         questions.append((q, a[0] if a else None, k.get("default")))
-        return next(it)
+        return picked(a[0], next(it)) if a else next(it)
 
     p = NS(interactive=True, section=lambda h: __import__("contextlib").nullcontext(), select=ask, confirm=ask,
            record=lambda label, val: recorded.append((label, val)))
@@ -369,7 +370,7 @@ def _eula_fake(monkeypatch, tmp_path, answers):
 def test_a_long_licence_is_previewed_saved_and_shown_in_full_on_request(monkeypatch, tmp_path):
     """vCenter's OVA: a ~94,000-character licence scrolled the question off screen."""
     long_text = "Foundation Agreement\n" + "\n".join(f"{n}. Clause text." for n in range(1, 1500))
-    run, out, questions, recorded = _eula_fake(monkeypatch, tmp_path, ["show:1", "accept"])
+    run, out, questions, recorded = _eula_fake(monkeypatch, tmp_path, ["Show licence 1", "Accept"])
     run([long_text, "Short licence two."])
     saved = tmp_path / "licences" / "VMware-vCenter-Server-Appliance-licence-1.txt"
     assert saved.read_text(encoding="utf-8") == long_text
@@ -391,7 +392,7 @@ def test_a_long_licence_is_previewed_saved_and_shown_in_full_on_request(monkeypa
 def test_declining_or_a_short_licence(monkeypatch, tmp_path):
     from vsphere_vm_deployment.errors import UserAborted
 
-    run, *_ = _eula_fake(monkeypatch, tmp_path, ["decline"])
+    run, *_ = _eula_fake(monkeypatch, tmp_path, ["Decline"])
     with pytest.raises(UserAborted, match="declined; nothing was deployed"):
         run(["x\n" * 200])
     run, out, questions, _ = _eula_fake(monkeypatch, tmp_path, [False])

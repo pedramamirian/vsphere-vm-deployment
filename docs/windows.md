@@ -74,8 +74,8 @@ Windows 11 Setup then stops at its requirements check, so vmdeploy checks the ke
 image is Windows 11, before sizing and the review:
 
 - **Interactively** (signed in with a password as an administrator), it explains why and offers the fix that fits:
-  *back up* the Native Key Provider that exists but is not backed up, *add* one (and make it the default and back
-  it up), or *make* an existing one the default. That change is separate from the deployment: it has its own plan
+  *back up* the Native Key Provider that exists but is not backed up, *add* one (back it up and make it
+  the default), or *make* an existing one the default. That change is separate from the deployment: it has its own plan
   and confirmation, and you can cancel instead (nothing is changed). The deployment then continues with a virtual
   TPM.
 - **With `--yes`**, a restricted account, or federated sign-in, it stops before anything is created and names the
@@ -88,11 +88,11 @@ image is Windows 11, before sizing and the review:
 **With vmdeploy** (an administrator; vSphere 7.0 U2 and later):
 
 ```powershell
-vmdeploy keyprovider add -p <vcenter-profile>     # add a Native Key Provider, make it the default, back it up
+vmdeploy keyprovider add -p <vcenter-profile>     # add a Native Key Provider, back it up, make it the default
 vmdeploy keyprovider list -p <vcenter-profile>    # check: Default yes, Backed up yes
 ```
 
-`vmdeploy keyprovider default --provider <name>` makes an existing key provider the default.
+`vmdeploy keyprovider default --provider <name>` makes an existing key provider the default (once it is backed up).
 
 **A Native Key Provider only works on hosts that are in a cluster.** vCenter refuses a virtual TPM on a host
 outside a cluster (*"The host does not support Native Key Provider because it is not in a cluster"*,
@@ -112,11 +112,14 @@ The full support table is in the [README](../README.md#virtual-tpm-where-it-work
 
 Also note: the vSphere Client ticks **"Use key provider only with TPM protected ESXi hosts"** by default: such a key provider only works on hosts with a physical TPM 2.0. `vmdeploy keyprovider list` shows which hosts have one, and the pre-flight check stops a virtual-TPM VM on a host without one.
 
-`add` shows its plan before changing anything, asks for a name (default `vmdeploy-nkp`), makes it the default
-key provider when there is none, and then backs it up (`--no-backup` to skip; `backup` later). It leaves "only
+`add` shows its plan before changing anything, asks for a name (default `vmdeploy-nkp`), backs it up, and then makes it the
+default key provider when there is none. If the backup file cannot be saved, the new key provider stays and the default is not
+changed. With `--no-backup` it does not become the default: run `backup` and `default` later. It leaves "only
 hosts with a TPM" off unless you pass `--tpm-required`. `vmdeploy keyprovider remove` deletes a key provider,
 but refuses while any VM still uses its keys (those VMs could not start again) or while a VM's configuration
-cannot be read (it might use them), and asks you to type its name.
+cannot be read (it might use them), and asks you to type its name. It asks once more if an ESXi host or a cluster uses
+the key provider, or may use it. vCenter itself does not refuse that, and
+[some uses cannot be found out](../README.md#what-keyprovider-remove-cannot-see).
 
 **Or in the vSphere Client**, to add the free **Native Key Provider**:
 
@@ -144,8 +147,8 @@ method, so it works in this case too):
 vmdeploy keyprovider backup -p <vcenter-profile>
 ```
 
-It asks for a password for the backup file (or set `VMDEPLOY_BACKUP_PASSWORD`; `--no-password` skips it, not
-recommended), uses vCenter's documented API to export the key provider, downloads the file from the address you
+It asks for a password for the backup file (or set `VMDEPLOY_BACKUP_PASSWORD`, which must not be empty; only
+`--no-password` makes an unprotected file, not recommended), uses vCenter's documented API to export the key provider, downloads the file from the address you
 are connected to (whatever name vCenter put in the link), and saves `<provider>-<date>.p12` in the current folder
 (`--out` to choose). vCenter then shows the key provider as backed up and uses it. The lasting fix is to give
 vCenter a real host name (an FQDN with DNS records, changed in the appliance management page on port 5480), which

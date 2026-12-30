@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 
-HOW_TO_ADD = ("Add one as an administrator with `vmdeploy keyprovider add` (adds a free Native Key Provider, makes "
-              "it the default and backs it up), or in the vSphere Client: select the vCenter > Configure > Security "
+HOW_TO_ADD = ("Add one as an administrator with `vmdeploy keyprovider add` (adds a free Native Key Provider, backs "
+              "it up and makes it the default), or in the vSphere Client: select the vCenter > Configure > Security "
               "> Key Providers > Add > Add Native Key Provider, then 'Back up' it (vCenter only uses it after a "
               "backup; if 'Back up' fails, `vmdeploy keyprovider backup`).")
 

@@ -65,13 +65,17 @@ def test_a_bracketed_ipv6_host_without_a_port_is_saved_without_its_brackets(isol
 
 
 def test_trust_remove_accepts_the_endpoint_as_profile_list_shows_it(tmp_path):
-    """Pins are stored as host:port; `trust remove [fd00::10]:443` (as `profile list` shows it) matched nothing."""
+    """Pins are stored as host:port; `trust remove [fd00::10]:443` (as `profile list` shows it) matched nothing. What is saved for
+    another server stays."""
     from vsphere_vm_deployment.trust import TrustStore
 
     store = TrustStore(tmp_path / "trust.json")
-    store.add_pin("fd00::10:443", NS(sha256="aa" * 32, subject="CN=vc", not_after=datetime.now(UTC), pem="PEM"))
-    assert store.remove("[fd00::10]:443") and store.pin("fd00::10:443") is None
+    for server in ("fd00::10:443", "vc.example.test:443"):
+        store.add_pin(server, NS(sha256="aa" * 32, subject="CN=vc", not_after=datetime.now(UTC), pem="PEM"))
+    store.add_cas("vc.example.test:443", ["CA"])
+    assert store.remove("[fd00::10]:443") == ["certificate"] and store.pin("fd00::10:443") is None
     assert not store.remove("[fd00::10]:443")
+    assert store.pin("vc.example.test:443")["sha256"] == "aa" * 32 and store.ca_for("vc.example.test:443") == "CA"
 
 
 # ------------------------------------------------------------------------------------------ certificates
@@ -290,12 +294,12 @@ def test_an_earlier_upload_under_a_dash_n_name_is_offered_before_other_copies(mo
 def test_deleting_iso_copies_names_the_datacenter_when_a_path_is_in_two(monkeypatch):
     from vsphere_vm_deployment import cli, inventory, isocopies
 
-    monkeypatch.setattr(isocopies, "iso_users", lambda conn: {})
+    monkeypatch.setattr(isocopies, "iso_usage", lambda conn: isocopies.Usage())
     monkeypatch.setattr(inventory, "discover", lambda conn: "inv")
     asked = []
     p = NS(confirm=lambda q, **k: asked.append(q) or False, record=lambda *a: None)
     path = "[vsanDatastore] vmdeploy-iso/a.iso"
-    cli._offer_iso_cleanup(None, p, [("Site-A", path), ("Site-B", path)], None)
+    cli._offer_iso_cleanup(NS(is_vcenter=True), p, [("Site-A", path), ("Site-B", path)], None)
     assert len(asked) == 2 and "Site-A" in asked[0] and "Site-B" in asked[1]
 
 
@@ -311,7 +315,6 @@ def test_a_copy_refused_as_it_starts_is_retried_or_reported_and_cleans_up_nothin
     names, deleted = {"a.iso": 5}, []
     monkeypatch.setattr(isolib, "list_folder", lambda ds_obj, ds, folder: dict(names))
     monkeypatch.setattr(isolib, "_size", lambda conn, dc, full: 5)
-    monkeypatch.setattr(isolib, "_size_on", lambda *a: 3)  # another deployment's half-written file is there
     monkeypatch.setattr(isolib, "wait_task", lambda task, **k: None)
 
     def copy(**k):
@@ -327,12 +330,13 @@ def test_a_copy_refused_as_it_starts_is_retried_or_reported_and_cleans_up_nothin
         ("[ds1] vmdeploy-iso/a-3.iso", "copied by vCenter, host to host")
 
     def refused(**k):
+        names["a-3.iso"] = 3  # another deployment's, half-written
         raise vim.fault.NoPermission(privilegeId="Datastore.FileManagement")
 
     fm.CopyDatastoreFile_Task = refused
-    with pytest.raises(DeploymentError, match="Copy ISO failed"):
+    with pytest.raises(DeploymentError, match="Copy ISO failed") as e:
         isolib.ensure_copied(conn, None, "[nfs] a.iso", None, "[ds1] vmdeploy-iso/a.iso")
-    assert deleted == []
+    assert deleted == [] and "a-3.iso" in names and "a-3.iso" not in e.value.message
 
     def dropped(**k):  # not a vSphere fault (e.g. the connection dropped): not taken for a refused copy
         raise ConnectionResetError("connection reset")
@@ -369,15 +373,15 @@ def test_a_folder_that_cannot_be_listed_does_not_start_a_copy_through_this_compu
         d.Deployment._reuse_uploaded_iso_named(fake, plan.iso_datastore_path)
 
 
-def _upload_fake(tmp_path, fm, deleted, notes):
+def _upload_fake(tmp_path, fm, left, notes):
     local = tmp_path / "x.iso"
     local.write_bytes(b"abc")
     plan = NS(datastore=NS(name="ds1", obj=None), dc=NS(obj=None, name="DC"), iso_datastore_path=None)
     view = NS(steps={"upload_iso": NS(weight=1)}, start=lambda *a: None, begin_transfer=lambda *a: (lambda n: None),
               done=lambda *a: None, note=lambda step, text, **k: notes.append(text))
     conn = NS(content=NS(fileManager=fm, rootFolder=None), is_vcenter=False, decision=None, session_cookie="c")
-    return NS(plan=plan, view=view, conn=conn, image=NS(path=local),
-              _delete_partial_upload=lambda full: deleted.append(full))
+    return NS(plan=plan, view=view, conn=conn, image=NS(path=local, sha256=None),
+              _clean_up_upload=lambda failure, full, read: left.append(full))
 
 
 def test_an_upload_gets_its_name_by_a_move_that_never_replaces_a_file(monkeypatch, tmp_path):
@@ -388,7 +392,7 @@ def test_an_upload_gets_its_name_by_a_move_that_never_replaces_a_file(monkeypatc
     from vsphere_vm_deployment import deploy as d
     from vsphere_vm_deployment import isolib
 
-    names, puts, moves, deleted, notes = {}, [], [], [], []
+    names, puts, moves, left, notes = {}, [], [], [], []
     monkeypatch.setattr(isolib, "list_folder", lambda ds_obj, ds, folder: dict(names))
     monkeypatch.setattr(isolib, "wait_task", lambda task, **k: None)
     monkeypatch.setattr(d, "upload_stream", lambda decision, method, path, f, size, **k: puts.append(path))
@@ -402,9 +406,9 @@ def test_an_upload_gets_its_name_by_a_move_that_never_replaces_a_file(monkeypatc
         return "task"
 
     fm = NS(MakeDirectory=lambda **k: None, MoveDatastoreFile_Task=move)
-    fake = _upload_fake(tmp_path, fm, deleted, notes)
+    fake = _upload_fake(tmp_path, fm, left, notes)
     d.Deployment._upload_iso(fake, reuse=False)
-    assert fake.plan.iso_datastore_path == "[ds1] vmdeploy-iso/x-2.iso" and deleted == [] and notes == []
+    assert fake.plan.iso_datastore_path == "[ds1] vmdeploy-iso/x-2.iso" and left == [] and notes == []
     source, dest, force = moves[-1]
     assert dest == "[ds1] vmdeploy-iso/x-2.iso" and force is False
     # Its own name is still an .iso (so `images prune` sees it if a run is cut off), never taken for a copy.
@@ -416,18 +420,18 @@ def test_an_upload_gets_its_name_by_a_move_that_never_replaces_a_file(monkeypatc
         raise vim.fault.FileLocked()
 
     fm.MoveDatastoreFile_Task = locked
-    fake = _upload_fake(tmp_path, fm, deleted, notes)
+    fake = _upload_fake(tmp_path, fm, left, notes)
     d.Deployment._upload_iso(fake, reuse=False)
-    assert "vmdeploy-upload-" in fake.plan.iso_datastore_path and deleted == [] and len(notes) == 1
+    assert "vmdeploy-upload-" in fake.plan.iso_datastore_path and left == [] and len(notes) == 1
 
     def broken(*a, **k):
         raise OSError("connection reset")
 
     monkeypatch.setattr(d, "upload_stream", broken)
-    fake = _upload_fake(tmp_path, fm, deleted, notes)
+    fake = _upload_fake(tmp_path, fm, left, notes)
     with pytest.raises(OSError):
         d.Deployment._upload_iso(fake, reuse=False)
-    assert len(deleted) == 1 and "vmdeploy-upload-" in deleted[0]  # only this run's own partial upload
+    assert len(left) == 1 and "vmdeploy-upload-" in left[0]  # cleaned up
 
 
 # ------------------------------------------------------------------------------------------ key provider backup
@@ -514,10 +518,15 @@ def test_a_sha256_is_checked_and_compared_in_one_form_on_the_command_line_and_in
     f.write_bytes(b"abc")
     sha = hashlib.sha256(b"abc").hexdigest()
     pasted = f"  {':'.join(sha[i:i + 2] for i in range(0, 64, 2)).upper()} \n"
-    assert check_sha256(pasted) == sha and check_sha256(None) is None and check_sha256("  ") is None
+    assert check_sha256(pasted) == sha and check_sha256(None) is None
     with pytest.raises(ConfigError, match="64 hexadecimal"):
         check_sha256("abc123")
-    assert ImageSpec(local="a.iso", sha256=pasted).sha256 == sha and ImageSpec(local="a.iso", sha256="  ").sha256 is None
+    assert ImageSpec(local="a.iso", sha256=pasted).sha256 == sha and ImageSpec(local="a.iso").sha256 is None
+    # an empty value once meant "no check", without a word (e.g. a script's variable that was never set)
+    with pytest.raises(ConfigError, match="--sha256 is empty"):
+        check_sha256("  ")
+    with pytest.raises(ValueError, match="image.sha256 is empty"):
+        ImageSpec(local="a.iso", sha256="  ")
     with pytest.raises(ValueError, match="image.sha256 must be a SHA-256"):
         ImageSpec(local="a.iso", sha256="abc123")
     img = images.resolve("local", str(f), sha256=pasted, prompter=None, progress_factory=lambda d, t: (lambda n: None))
@@ -550,12 +559,13 @@ def test_notes_about_reading_an_iso_go_to_the_upload_step(monkeypatch, tmp_path)
 
     dest = tmp_path / "x.iso"
     dest.write_bytes(b"abc")
-    images._write_meta(dest, source="[ds1] iso/x.iso", size=3, modified="t1")
+    images._write_meta(dest, source="[ds1] iso/x.iso", size=3, modified="t1", sha256=hashlib.sha256(b"abc").hexdigest())
     monkeypatch.setattr(isolib, "_stat", lambda conn, dc, full: (3, "t1"))
     notes = []
     fake = NS(conn=None, view=NS(note=lambda step, text, **k: notes.append(step)),
               _datacenter_of=lambda ds: NS(obj=None))
-    assert d.Deployment._read_datastore_file(fake, "[ds1] iso/x.iso", None, dest=dest, step="upload_iso") == dest
+    assert d.Deployment._read_datastore_file(fake, "[ds1] iso/x.iso", lambda d, t: (lambda n: None), dest=dest,
+                                             step="upload_iso") == dest
     assert notes == ["upload_iso"]
 
 
@@ -644,7 +654,7 @@ def test_vm_notes_name_a_local_image_by_its_file_name_only(tmp_path):
     from vsphere_vm_deployment import deploy as d
 
     iso = tmp_path / "private-folder" / "x.iso"
-    fake = NS(m=NS(vm=NS(notes="")), image=NS(source_kind="local", path=iso, display=str(iso), sha256="ab" * 32))
+    fake = NS(batch_id=None, _origin=lambda: None, m=NS(vm=NS(notes="")), image=NS(source_kind="local", path=iso, display=str(iso), sha256="ab" * 32))
     notes = d.Deployment._annotation(fake)
     assert "image: x.iso (local file)" in notes and "private-folder" not in notes and str(tmp_path) not in notes
     fake.image = NS(source_kind="url", path=iso, display="https://example.com/x.iso", sha256=None)
@@ -681,39 +691,6 @@ def test_a_refused_sample_read_says_why_in_the_log(monkeypatch, caplog):
     assert "HTTP 403 Forbidden" in caplog.text and "/folder/x.iso" in caplog.text and "dsName" not in caplog.text
 
 
-def test_access_remove_plan_does_not_promise_to_keep_a_folder_its_vms_may_empty():
-    """With --delete-vms (or that answer to the question after the plan), the account's folder is deleted once its
-    VMs are gone, but the plan said it 'is KEPT'. Names are escaped: '[' is allowed in folder names, and
-    'vmdeploy-[/]' made Rich raise before the plan was shown."""
-    from rich.text import Text
-
-    from vsphere_vm_deployment.cli import _folder_plan_row
-
-    assert _folder_plan_row("vmdeploy-x", 0, False) == "vmdeploy-x (created by setup)"
-    assert "is KEPT: it still holds 2 item(s)" in _folder_plan_row("vmdeploy-x", 2, False)
-    row = _folder_plan_row("vmdeploy-x", 6, True)
-    assert "deleted after its VMs, if they are deleted" in row and "is KEPT" not in row
-    for name in ("vmdeploy-[/]", "vmdeploy-[lab]"):
-        assert Text.from_markup(_folder_plan_row(name, 0, False)).plain == f"{name} (created by setup)"
-
-
-def test_a_folder_is_emptied_by_deleting_vms_only_when_nothing_else_is_in_it():
-    """The plan said a folder 'may be deleted' when it held a VM vmdeploy never deletes, or a subfolder."""
-    from pyVmomi import vim
-
-    from vsphere_vm_deployment import access
-
-    ours, theirs, sub = vim.VirtualMachine("vm-1"), vim.VirtualMachine("vm-2"), vim.Folder("group-v9")
-
-    def is_ours(vm):
-        return vm is ours
-
-    assert access.emptied_by_deleting_vms(NS(childEntity=[ours]), is_ours) is True
-    assert access.emptied_by_deleting_vms(NS(childEntity=[ours, theirs]), is_ours) is False
-    assert access.emptied_by_deleting_vms(NS(childEntity=[ours, sub]), is_ours) is False
-    assert access.emptied_by_deleting_vms(NS(childEntity=[]), is_ours) is False
-
-
 def test_iso_lists_show_small_files_in_a_readable_unit():
     """`images prune` listed a 1 MB file in vmdeploy-iso/ as '0.0 GB'."""
     from vsphere_vm_deployment import isolib
@@ -721,19 +698,6 @@ def test_iso_lists_show_small_files_in_a_readable_unit():
     iso = isolib.DatastoreIso("ds1", "vmdeploy-iso/x.iso", 1_048_576, {"h1"}, 1, "DC")
     assert "(1.0 MB;" in iso.label()
     assert "(3.2 GB;" in isolib.DatastoreIso("ds1", "iso/y.iso", 3_405_469_696, {"h1"}, 1, "DC").label()
-
-
-def test_access_remove_plan_lists_the_folder_label_when_its_last_folder_goes():
-    """Real-environment re-test: `access remove` deleted the 'vmdeploy' custom attribute along with the last folder
-    that carried it, but the plan listed it only when no folder used it any more."""
-    from vsphere_vm_deployment.access import label_plan
-
-    assert label_plan([], False, True) == "no folder uses it any more"
-    assert label_plan([(0, False)], False, False) == "the label on the folder(s) above; no other folder uses it"
-    assert "removed too if they are deleted" in label_plan([(0, False), (6, True)], False, False)
-    assert label_plan([(0, False)], True, False) is None  # another setup's folder keeps it
-    assert label_plan([(2, False)], False, False) is None  # this folder is kept, and so is its label
-    assert label_plan([], False, False) is None
 
 
 # ------------------------------------------------------------------ fourth review (changes after the re-tests)
@@ -842,8 +806,9 @@ def test_a_copy_of_an_earlier_dash_n_upload_gets_the_images_own_name(monkeypatch
     from vsphere_vm_deployment import isolib
 
     ours = isolib.DatastoreIso("ds2", "vmdeploy-iso/x-2.iso", 10, {"h2"}, 2, "DC")  # another host's datastore
-    fake, _, _ = _iso_choice_fake(monkeypatch, tmp_path, [ours], {ours.full: True})
+    fake, asked, _ = _iso_choice_fake(monkeypatch, tmp_path, [ours], {ours.full: True})
     d.Deployment._find_same_iso_on_datastores(fake)
+    assert len(asked) == 1 and ours.full in asked[0]
     assert fake.plan.iso_copy_from == ours.full and fake.plan.iso_datastore_path == "[ds1] vmdeploy-iso/x.iso"
 
 
@@ -1000,7 +965,24 @@ def test_a_certificate_failure_while_checking_an_earlier_upload_stops_the_run(mo
             d.Deployment._reuse_uploaded_iso(fake, 10)
 
 
-def test_vmdeploys_vms_are_read_in_one_go_per_folder(monkeypatch):
+WHO, WHERE = "VSPHERE.LOCAL\\svc-deploy", "11111111-2222-3333-4444-555555555555"
+
+
+def notes_of(moid):
+    """The Notes of a VM that WHO deployed, with this ID."""
+    from vsphere_vm_deployment import vmnotes
+
+    return vmnotes.build(None, "x.iso", None, origin=(WHO, WHERE, f"uuid-of-{moid}"))
+
+
+@pytest.fixture
+def here(monkeypatch):
+    from vsphere_vm_deployment import inventory
+
+    monkeypatch.setattr(inventory, "server_uuid", lambda conn: WHERE)
+
+
+def test_vmdeploys_vms_are_read_in_one_go_per_folder(monkeypatch, here):
     """Fourth review: every VM's whole configuration was fetched on its own (several times) to read its Notes, and
     its name one request at a time (twice). Names and markers now come from one request per folder."""
     from vsphere_vm_deployment import access, inventory
@@ -1010,13 +992,14 @@ def test_vmdeploys_vms_are_read_in_one_go_per_folder(monkeypatch):
 
     def collect(conn, vimtype, paths, root=None, strict=False):
         calls.append((paths, root.name, strict))
-        return [(vm2, {"name": "b", "config.annotation": "x\n[deployed-by: vsphere-vm-deployment]"}),
+        return [(vm2, {"name": "b", "config.annotation": notes_of("vm-2"), "config.instanceUuid": "uuid-of-vm-2"}),
                 (vm1, {"name": "c", "config.annotation": "someone else's VM"}), (vm3, {"name": "a"})]
 
     monkeypatch.setattr(inventory, "collect", collect)
-    [(folder, recs)] = access.vms_in_folders(None, [NS(name="vmdeploy-x", _moId="group-v1")])
-    assert folder == "vmdeploy-x" and [(r.name, r.ours) for r in recs] == [("a", False), ("b", True), ("c", False)]
-    assert calls == [(["name", "config.annotation"], "vmdeploy-x", True)]
+    monkeypatch.setattr(access, "_in_use_by_others", lambda *a: "")
+    [(folder, recs)] = access.vms_in_folders(None, [(NS(name="vmdeploy-x", _moId="group-v1"), {WHO})], [])
+    assert folder == "vmdeploy-x" and [(r.name, r.ours, r.kept) for r in recs] == [("a", False, ""), ("b", True, ""), ("c", False, "")]
+    assert calls == [(["name", "config.annotation", "config.instanceUuid"], "vmdeploy-x", True)]
 
 
 def test_a_copy_failing_its_full_check_falls_back_to_earlier_uploads_before_uploading(monkeypatch):
@@ -1035,7 +1018,7 @@ def test_a_copy_failing_its_full_check_falls_back_to_earlier_uploads_before_uplo
     plan = NS(iso_found_on_datastore=True, iso_copy_from=None, iso_copy_via_pc=False,
               iso_datastore_path="[shared] isos/x.iso")
     fake = NS(plan=plan, view=NS(skip=lambda *a, **k: None, start=start), _copy_is_genuine=lambda full: False,
-              _upload_iso=lambda *a, **k: uploads.append(k))
+              _upload_iso=lambda *a, **k: uploads.append(k), _replace_existing=lambda: None)
     fake._stage_iso = lambda: d.Deployment._stage_iso(fake)
     fake._create_iso_vm = lambda: d.Deployment._create_iso_vm(fake)
     with pytest.raises(Stop):
@@ -1081,7 +1064,7 @@ def test_an_iso_on_the_vms_own_datastore_is_always_usable_where_it_is():
     assert not d._iso_in_place(plan, isolib.DatastoreIso("ds9", "isos/x.iso", 10, {"h1"}, 2, "DC"))
 
 
-def test_access_remove_lists_each_vm_once_with_nested_folders(monkeypatch):
+def test_access_remove_lists_each_vm_once_with_nested_folders(monkeypatch, here):
     """Final review: with a permission on a parent of setup's folder, the child's VMs were listed twice; the second
     deletion attempt failed on the VM just deleted, before the permissions and roles were removed."""
     from vsphere_vm_deployment import access, inventory
@@ -1089,12 +1072,13 @@ def test_access_remove_lists_each_vm_once_with_nested_folders(monkeypatch):
     vm1, vm2 = NS(_moId="vm-1"), NS(_moId="vm-2")
     inside = {"Lab": [(vm1, {"name": "a"}), (vm2, {"name": "b"})], "vmdeploy-x": [(vm2, {"name": "b"})]}
     monkeypatch.setattr(inventory, "collect", lambda conn, t, paths, root=None, strict=False: inside[root.name])
-    folders = [NS(name="Lab", _moId="group-v1"), NS(name="vmdeploy-x", _moId="group-v2")]
-    [(folder, recs)] = access.vms_in_folders(None, folders)
+    folders = [(NS(name="Lab", _moId="group-v1"), {WHO}), (NS(name="vmdeploy-x", _moId="group-v2"), {WHO})]
+    monkeypatch.setattr(access, "_in_use_by_others", lambda *a: "")
+    [(folder, recs)] = access.vms_in_folders(None, folders, [])
     assert folder == "Lab" and [r.vm for r in recs] == [vm1, vm2]
 
 
-def test_access_remove_stops_when_the_vms_cannot_be_read(monkeypatch):
+def test_access_remove_stops_when_the_vms_cannot_be_read(monkeypatch, here):
     """Final review: a failed read showed every VM as 'not deployed by vmdeploy' in the plan. Now nothing is
     removed and the error says why, also when the folder's own name cannot be read any more."""
     from vsphere_vm_deployment import access, inventory
@@ -1104,8 +1088,9 @@ def test_access_remove_stops_when_the_vms_cannot_be_read(monkeypatch):
         raise RuntimeError("timed out")
 
     monkeypatch.setattr(inventory, "collect", fail)
-    with pytest.raises(DeploymentError, match=r"Could not read the VMs: timed out \(folder vmdeploy-x\)\. Nothing"):
-        access.vms_in_folders(None, [NS(name="vmdeploy-x", _moId="group-v1")])
+    with pytest.raises(DeploymentError, match=r"Could not read the VMs: timed out \(folder vmdeploy-x\)\. "
+                       r"No access was taken away, and nothing in vSphere was changed\.$"):
+        access.vms_in_folders(None, [(NS(name="vmdeploy-x", _moId="group-v1"), {WHO})], [])
 
     class Gone:  # the session expired: reading the folder's name fails as well
         _moId = "group-v1"
@@ -1115,7 +1100,7 @@ def test_access_remove_stops_when_the_vms_cannot_be_read(monkeypatch):
             raise ConnectionResetError("connection reset")
 
     with pytest.raises(DeploymentError, match=r"Could not read the VMs: connection reset \(folder group-v1\)"):
-        access.vms_in_folders(None, [Gone()])
+        access.vms_in_folders(None, [(Gone(), {WHO})], [])
 
 
 # ------------------------------------------------------------------ bulk VM reads and the Notes block
@@ -1215,7 +1200,7 @@ def test_list_reads_every_vm_in_one_request(monkeypatch):
     assert "2026 [/] by hand" in r.output
 
 
-def test_access_remove_deletes_only_vms_the_plan_listed_and_that_are_still_marked(monkeypatch, caplog):
+def test_access_remove_deletes_only_vms_the_plan_listed_and_that_are_still_marked(here, monkeypatch, caplog):
     """The delete loop: a VM is deleted only if the plan said it was deployed by vmdeploy AND its Notes still say
     so when read right before its own deletion (one small request, not its whole configuration, twice). A VM that
     cannot be read then, or is no longer marked, is kept with the reason; its ISO copies are passed on only when it
@@ -1232,9 +1217,11 @@ def test_access_remove_deletes_only_vms_the_plan_listed_and_that_are_still_marke
         fileName="[ds1] vmdeploy-iso/x.iso"))
     other_iso = vim.vm.device.VirtualCdrom(backing=vim.vm.device.VirtualCdrom.IsoBackingInfo(
         fileName="[ds1] isos/y.iso"))  # not one of vmdeploy's copies
-    ours = vmnotes.build(None, "x.iso", None)
-    fresh = {"vm-1": {"config.annotation": ours, "config.hardware.device": [iso, other_iso]},
+    old = vmnotes.build(None, "x.iso", None)  # of an earlier version
+    fresh = {"vm-1": {"config.annotation": notes_of("vm-1"), "config.instanceUuid": "uuid-of-vm-1",
+                      "config.hardware.device": [iso, other_iso]},
              "vm-2": {"config.annotation": "marker removed since the plan"},
+             "vm-5": {"config.annotation": old, "config.instanceUuid": "uuid-of-vm-5"},
              "vm-4": DeploymentError("Could not read the VM: it may have been deleted or moved meanwhile.")}
     read, deleted, warnings, walked = [], [], [], []
 
@@ -1248,15 +1235,20 @@ def test_access_remove_deletes_only_vms_the_plan_listed_and_that_are_still_marke
     monkeypatch.setattr(inventory, "vm_properties_of", props_of)
     monkeypatch.setattr(access, "delete_vm", lambda vm, label=None: deleted.append((vm._moId, label)))
     monkeypatch.setattr(isocopies, "datacenter_of", lambda vm: walked.append(vm._moId) or "DC")
-    recs = [access.FolderVM(NS(_moId=f"vm-{n}"), f"web0{n}", n != 3) for n in (1, 2, 3, 4)]
+    recs = [access.FolderVM(NS(_moId=f"vm-{n}"), f"web0{n}", n != 3, accounts=frozenset({WHO})) for n in (1, 2, 3, 4, 5)]
     shown = []
-    done, isos = access.delete_planned(None, [("vmdeploy-x", recs)], warnings.append, on_removed=shown.append)
+    monkeypatch.setattr(access, "_in_use_by_others", lambda *a: "")
+    monkeypatch.setattr(access, "_not_taken_away", lambda conn, folder, account, mine: "" if account == WHO else "?")
+    done, isos = access.delete_planned(None, [("vmdeploy-x", recs)], [], warnings.append, on_removed=shown.append)
     assert deleted == [("vm-1", "web01")] and done == shown == ["VM web01 (powered off and deleted)"]
     assert isos == [("DC", "[ds1] vmdeploy-iso/x.iso")] and walked == ["vm-1"]
-    assert read == ["vm-1", "vm-2", "vm-4"]  # the VM the plan listed as not vmdeploy's is never read or deleted
+    assert [r.deleted for r in recs] == [True, False, False, False, False]
+    assert read == ["vm-1", "vm-2", "vm-4", "vm-5"]  # the VM the plan listed as not vmdeploy's is never read or deleted
     assert warnings == ["Kept VM 'web02': its Notes no longer mark it as deployed by vmdeploy.",
                         "Kept VM 'web03': it was not deployed by vmdeploy.",
-                        "Kept VM 'web04': Could not read the VM: it may have been deleted or moved meanwhile."]
+                        "Kept VM 'web04': Could not read the VM: it may have been deleted or moved meanwhile.",
+                        "Kept VM 'web05': its Notes do not say which account deployed it (it was deployed by an earlier version, "
+                        "or that could not be noted)."]
     logged = [r.getMessage() for r in caplog.records]  # the deletion itself is logged by delete_vm
     assert all(w in logged for w in warnings)
 
@@ -1276,10 +1268,11 @@ def test_host_names_in_other_letter_cases_are_one_server(tmp_path):
     assert Profile(name="a", host=" VCSA.Example.COM ").host == "vcsa.example.com"
     assert Profile(name="b", host="[FD00::10]").host == "fd00::10"
     store = TrustStore(tmp_path / "trusted_hosts.json")
-    store.path.write_text(json.dumps({"pins": {"VCSA.Example.COM:443": {"sha256": "ab"}},
+    store.path.write_text(json.dumps({"pins": {"VCSA.Example.COM:443": {"sha256": "ab" * 32}},
                                       "cas": {"VC2.example.com:443": {"pems": ["x"]}}}), encoding="utf-8")
-    assert store.pin("vcsa.example.com:443") == {"sha256": "ab"} and store.ca_bundle() == "x"
-    assert store.remove("VC2.EXAMPLE.COM:443") and store.ca_bundle() is None
+    assert store.pin("vcsa.example.com:443") == {"sha256": "ab" * 32}
+    assert store.ca_for("vc2.example.com:443") == "x"
+    assert store.remove("VC2.EXAMPLE.COM:443") and store.ca_for("vc2.example.com:443") is None
 
 
 @pytest.mark.parametrize("call", ["key provider", "token exchange", "CA download"])
@@ -1571,8 +1564,6 @@ def test_the_account_history_matches_a_server_however_its_name_was_typed(isolate
     assert e["removed"]
     access.record_setup("vcsa.example.com:443", r"VSPHERE.LOCAL\svc-deploy")  # replaces the entry, not a second
     assert len(access.load_history()) == 1
-    access.forget_account("VCSA.EXAMPLE.COM:443", r"vsphere.local\svc-deploy")
-    assert access.load_history() == []
     assert access.same_endpoint("[FD00::10]:443", "[fd00::10]:443")
     assert not access.same_endpoint("vcsa.example.com:443", "vcsa.example.com:8443")
 
@@ -1620,9 +1611,11 @@ def test_access_remove_logs_each_removal_as_it_happens(caplog):
     def refuse(roleId, failIfUsed):  # noqa: N803 - the vSphere API's names
         raise RuntimeError("vCenter refused")
 
-    am = NS(RemoveEntityPermission=lambda entity, user, isGroup: None, RemoveAuthorizationRole=refuse)
-    perms = [NS(entity=NS(name="vmdeploy-ops"), principal=r"VSPHERE.LOCAL\svc-deploy", group=False),
-             NS(entity=None, principal=r"VSPHERE.LOCAL\svc-deploy", group=False)]  # removed with its role
+    am = NS(roleList=[], RemoveEntityPermission=lambda entity, user, isGroup: None, RemoveAuthorizationRole=refuse,
+            RetrieveRolePermissions=lambda roleId: [],
+            RetrieveEntityPermissions=lambda entity, inherited: [q for q in perms if q.entity is entity])
+    perms = [NS(entity=e, principal=r"VSPHERE.LOCAL\svc-deploy", group=False, roleId=7, propagate=True)
+             for e in (NS(name="vmdeploy-ops"), None)]  # None: the server did not say where
     found = access.ExistingAccess(roles={"vmdeploy-deployer": 7}, permissions=perms, local_users=[])
     caplog.set_level(logging.INFO, logger="vsphere_vm_deployment.access")
     shown = []
@@ -1630,12 +1623,12 @@ def test_access_remove_logs_each_removal_as_it_happens(caplog):
         access.remove(NS(content=NS(authorizationManager=am)), found, on_removed=shown.append)
     named = rf"Permission for VSPHERE.LOCAL\svc-deploy on {access.entity_label(perms[0].entity)}"
     assert [r.getMessage() for r in caplog.records] == [f"Removed: {named}"] and shown == [named]
-    # the role went: so did the permission on the object the server did not name, and only now is it reported
+    # the role goes only if the server says that nothing uses it: a permission nobody can name is never taken with it
     shown.clear()
-    am.RemoveAuthorizationRole = lambda roleId, failIfUsed: None
+    asked = []
+    am.RemoveAuthorizationRole = lambda roleId, failIfUsed: asked.append(failIfUsed)
     access.remove(NS(content=NS(authorizationManager=am)), found, on_removed=shown.append)
-    assert shown == [named, "Role vmdeploy-deployer",
-                     r"Permission for VSPHERE.LOCAL\svc-deploy on an object the server did not name (with its role)"]
+    assert shown == [named, "Role vmdeploy-deployer"] and asked == [True]
 
 
 def test_account_history_dates_are_shown_in_local_time():
