@@ -324,7 +324,7 @@ def test_a_vm_waiting_for_its_address_frees_its_build_slot(monkeypatch):
     dep.plan = NS(dc=NS(hosts={}))
     dep.n_vms = dep.n_per_host = dep.n_uploads = 1
     dep.stop_new, dep.cancel = threading.Event(), threading.Event()
-    dep.stop_on_failure = False
+    dep.stop_on_failure, dep.file = False, b.ResultsFile("batch-1")
     dep._execute()
     assert [s.status for s in dep.slots] == [b.DEPLOYED] * 3
 

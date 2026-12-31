@@ -455,7 +455,7 @@ def test_the_shared_session_is_kept_while_vms_are_built(monkeypatch):
     dep.slots = [batch.Slot(n=1, i=1, target=target, name="web01")]
     dep.plan, dep.n_vms, dep.n_per_host, dep.n_uploads = NS(dc=NS(hosts={})), 1, 1, 1
     dep.stop_new, dep.cancel, dep.stop_on_failure = threading.Event(), threading.Event(), False
-    dep.clone_lock, dep.save_progress = threading.Lock(), lambda: None
+    dep.clone_lock, dep.save_progress, dep.file = threading.Lock(), lambda: None, batch.ResultsFile("batch-1")
     dep.conn = NS(si=NS(CurrentTime=alive.set), profile=NS(endpoint="vc.example.test"))
     dep._execute()
     assert dep.slots[0].status == batch.DEPLOYED

@@ -917,8 +917,19 @@ does not undo) or `unresolved` (somebody has to look), and `datastore_folder` na
 
 The results file is there from the moment you confirm the review, and is saved again whenever a VM starts, exists or ends.
 If the run is killed (a crash, a closed window, a power cut), it says which VMs were done and which were `building`, as
-far as the run knew: a VM created in the last moments may be missing from it, so also look at `vmdeploy list`. It is a
-record, not an undo: nothing is cleaned up or finished by itself.
+far as the run knew. It is a record, not an undo: nothing is cleaned up or finished by itself. It has limits:
+
+- **It can lack a VM, or call a complete one `building` or `not-started`**: what happened in the last moments, or while
+  the file could not be saved, is not in it. So also look at `vmdeploy list`. A save fails when the disk is full or the share
+  is offline, and on Windows while another program has the file open, e.g. a virus scanner or a sync client. vmdeploy
+  tries again while it builds VMs.
+- **Give a retry the file of the last retry.** With an older one, VMs that a later retry deployed are on its list again, and
+  `--replace --yes` deletes them without a question. Only what a killed retry made is left alone then too, as long as that
+  retry's file is in the log folder and can be read.
+- **The file of an earlier run can be missing.** A VM made by a batch that the other files do not name then counts as that
+  run's: it is replaced only when you agree, not with `--yes`.
+- **It knows an earlier run's VM by its Notes** (`batch: …`). One whose Notes were changed is treated like any other VM
+  of that name.
 
 | Option | Meaning |
 |---|---|
@@ -928,7 +939,7 @@ record, not an undo: nothing is cleaned up or finished by itself.
 | `--per-host N` | VMs built on one host at the same time (default 2). vCenter runs at most 8 deployments per host at once and queues the rest, so more than 8 is refused |
 | `--stop-on-failure` | Start no new VMs after one fails (for troubleshooting) |
 | `--keep-failed` | Keep a VM that failed half-way instead of deleting it. Not one whose disks were still being uploaded: vCenter, or else vmdeploy, tries to remove it all the same, and the summary says so if it is still there |
-| `--retry-failed FILE` | Deploy only the VMs that the results file lists as failed, skipped or not started, the way that run did: its manifest, image source, profile and batch options (`--batch` is implied; anything given again on the command line wins), and the same answers: each question is answered as before (shown with "as in the first run") while the answer still fits, so only the password is asked (and nothing with `--yes`); "Change my answers" at the review changes any. Licences and passwords are never reused, nor a URL holding a password or token (it is asked again; with `--yes`, give `--url`). If that run's manifest is gone, what it set is asked again (`--yes` stops). If the image is not the one that run deployed (e.g. a newer `ubuntu-lts` build), the review says so (`--yes` stops). The same goes for a manifest that changed since; to use it as it is now with `--yes`, give it with `-f`. On Windows, a manifest or image that the results file names on another computer (`\\server\share`) is not opened, unless the file is in the same share: give it with `-f` or `--local`. With a total number of VMs, each goes to the host the first run put it on. The retry must go to the same server as that run. VMs that were being built when that run was killed, that it could not delete, or that may exist without it knowing are retried only when no VM of that name is there. `latest` is the newest results file in the [log folder](#vmdeploy-logs); a file name alone is looked up there too |
+| `--retry-failed FILE` | Deploy only the VMs that the results file lists as failed, skipped or not started, the way that run did: its manifest, image source, profile and batch options (`--batch` is implied; anything given again on the command line wins), and the same answers: each question is answered as before (shown with "as in the first run") while the answer still fits, so only the password is asked (and nothing with `--yes`); "Change my answers" at the review changes any. Licences and passwords are never reused, nor a URL holding a password or token (it is asked again; with `--yes`, give `--url`). If that run's manifest is gone, what it set is asked again (`--yes` stops). If the image is not the one that run deployed (e.g. a newer `ubuntu-lts` build), the review says so (`--yes` stops). The same goes for a manifest that changed since; to use it as it is now with `--yes`, give it with `-f`. On Windows, a manifest or image that the results file names on another computer (`\\server\share`) is not opened, unless the file is in the same share: give it with `-f` or `--local`. With a total number of VMs, each goes to the host the first run put it on. The retry must go to the same server as that run. VMs that were being built when that run was killed, that it could not delete, or that may exist without it knowing are retried only when no VM of that name is there, or to replace it (`--replace`). The same goes for a VM that a killed run made but could no longer note in its file. A killed run's VM may be complete: the review says so before it is replaced, and with `--yes` it is not replaced. All this goes for every later retry too, until that VM is deleted. `latest` is the newest results file in the [log folder](#vmdeploy-logs); a file name alone is looked up there too |
 | `--replace` | VM names that already exist in the target folder: delete and re-create those VMs (only VMs this tool deployed). Each is deleted right before its new VM is created ([Replacing a VM](#replacing-a-vm)) |
 
 An ISO is placed once and copied by vCenter to the other datastores that need it, so it leaves your computer at
@@ -991,7 +1002,9 @@ Notes name the same batch as the file (`batch: …`). No option changes that.
 - **The file cannot be used.** It is damaged, was edited, or does not belong together with the file of the run it retried.
   It is refused as a whole. Use an intact copy, or delete the VMs one by one.
 - **The batch did not finish, or is still running.** Make sure that it is not running any more, then run the command
-  without `--yes` and confirm it.
+  without `--yes` and confirm it. It deletes only the VMs that the file lists: look for others with `vmdeploy list`. With
+  the file of a retry, it says when a run before it did not finish. It then ends with exit code 4, even if it deleted every
+  VM that is listed.
 
   Do not add an ID or a server to a results file by hand: it would point the deletion at whatever VM has that ID.
 
@@ -1649,8 +1662,8 @@ Manifest paths may use `/` on every OS, including Windows.
   or pass `--trust-fingerprint <SHA-256>` after verifying the fingerprint out-of-band. With that option, any other
   certificate is refused, also one that your OS trusts.
 - Exit codes: `0` success, `1` error, `2` configuration / missing input, `3` licence restriction,
-  `4` a batch deployed some VMs but not all, or `destroy --batch` left some of its VMs, `130` cancelled or declined. A batch
-  where no VM deployed exits with `1`, and so does `destroy --batch` when every deletion failed.
+  `4` a batch deployed some VMs but not all, or `destroy --batch` left some of its VMs, or may have, `130` cancelled or
+  declined. A batch where no VM deployed exits with `1`, and so does `destroy --batch` when every deletion failed.
 
 ## Troubleshooting
 

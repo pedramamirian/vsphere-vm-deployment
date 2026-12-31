@@ -142,7 +142,7 @@ def test_errors_and_warnings_in_a_results_file_hold_no_secret(monkeypatch):
     register_secret("synthetic-pw")
     slot = NS(n=1, name="web-synthetic-pw-01", pattern_name="web", target=NS(where="esx1", datastore=None), address=None,
               hostname=None, status=batch.FAILED, step="x", error="said synthetic-pw", hint="try synthetic-pw", kept=False, created=False,
-              cleanup_failed=False, unconfirmed=False, folder_left=None, vm_id=None, vm_uuid=None, replaced=None, replace_vm=None,
+              cleanup_failed=False, unconfirmed=False, folder_left=None, vm_id=None, vm_uuid=None, replaced=None, replace_vm=None, left=None,
               result={"warnings": ["and synthetic-pw"]}, warnings=["also synthetic-pw"])
     row = batch.BatchDeployment._row(None, slot)
     assert row["error"] == "said ***" and row["hint"] == "try ***" and row["warnings"] == ["also ***", "and ***"]

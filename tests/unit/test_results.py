@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,6 +19,8 @@ from test_deletion_safety import (
     Server,
     batch_of,
     builder,
+    equip,
+    plan_for,
     results,
     run,
     said,
@@ -30,7 +33,7 @@ from vsphere_vm_deployment.errors import ConfigError, DeploymentError, UserAbort
 from vsphere_vm_deployment.manifest import BatchSpec, Manifest
 from vsphere_vm_deployment.profiles import Profile, ProfileStore
 
-ONE, TWO = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
+ONE, TWO, THREE, FOUR = (f"aaaaaaaa-0000-4000-8000-00000000000{k}" for k in (1, 2, 3, 4))
 FAILED = {"name": "web02", "status": "failed"}
 
 
@@ -252,6 +255,44 @@ def test_a_retry_of_a_batch_that_may_still_run_is_not_started_unasked(server, mo
         dep.run()
 
 
+def test_a_batch_without_an_end_is_not_said_to_have_nothing_to_delete(server, monkeypatch, tmp_path):
+    """Its file can be older than its VMs. With one that listed none, `destroy --batch --yes` said "nothing to delete" and ended
+    with 0, without a word about the missing end."""
+    server.add("vm-1", "web01", notes=of_batch(ONE))
+    f = unfinished(tmp_path, [{"name": "web01", "status": "not-started"}], batch_id=ONE)
+    r = run("destroy", "--batch", f, "--yes")
+    assert r.exit_code == 2 and "did not finish" in said(r) and "look at `vmdeploy list`" in said(r)
+    assert "nothing to delete" not in said(r)
+    at_a_terminal(monkeypatch, ("Has that run ended", "no"))
+    assert run("destroy", "--batch", f).exit_code == 130
+    at_a_terminal(monkeypatch, ("Has that run ended", "yes"))
+    r = run("destroy", "--batch", f)
+    assert r.exit_code == 0 and "look at `vmdeploy list`" in " ".join(shown_before("Has that run ended", r.output).split())
+    assert "lists no deployed VMs: nothing was deleted" in said(r) and server.events == []
+    r = run("destroy", "--batch", results(tmp_path, [{"name": "web01", "status": "not-started"}], vcenter_uuid=HERE), "--yes")
+    assert r.exit_code == 0 and "nothing was deleted" in said(r) and "vmdeploy list" not in said(r)  # one with an end: all is known
+
+
+@pytest.mark.parametrize("listed", ["one VM", "one that is gone", "none"])
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_finished_retry_does_not_hide_that_the_run_before_did_not_finish(server, tmp_path, ended, listed):
+    """The retry asked whether that run is over, not whether its file has all of its VMs. `destroy --batch --yes` with the retry's
+    file deletes what the files list, as before, but does not end as if nothing could be left."""
+    if listed == "one VM":
+        server.add("vm-1", "web01", notes=of_batch(ONE))
+    server.add("vm-2", "web02", notes=of_batch(ONE))  # the first run's file does not know it
+    rows = [{**ROW, "status": "not-started", "moid": None} if listed == "none" else ROW,
+            {"name": "web02", "status": "not-started"}]
+    first = results(tmp_path, rows, "first.json", vcenter_uuid=HERE, batch_id=ONE, **({} if ended else {"finished": None}))
+    second = results(tmp_path, [{"name": "web02", "status": "skipped"}], "second.json", vcenter_uuid=HERE, batch_id=TWO,
+                     retry_of="first.json", retry_of_id=ONE)
+    r = run("destroy", "--batch", second, "--yes")
+    assert r.exit_code == (0 if ended else 4) and server.deleted == (["vm-1"] if listed == "one VM" else []), r.output
+    assert (f"{first.name}: this batch did not finish" in said(r) and "look at `vmdeploy list`" in said(r)) == (not ended)
+    if listed == "one that is gone":
+        assert ("Nothing to delete." if ended else "Nothing to delete among the VMs that are listed.") in said(r)
+
+
 def _without_an_end(f, how):
     doc = json.loads(f.read_text(encoding="utf-8"))
     doc.pop("finished")
@@ -308,6 +349,313 @@ def test_a_vm_that_was_being_built_is_never_built_a_second_time_beside_the_first
     assert "was building it when it stopped" in two.blockers[0] and "destroy --batch" in two.blockers[0]
 
 
+def earlier_runs(tmp_path, runs, missing=()):
+    """The results file of the last of these runs, each a retry of the one before: (batch ID, does it have an end, what its file says
+    of web02: the status, or the row, or None). The files of the `missing` ones (0 is the first) are not there any more."""
+    files = []
+    for k, (batch_id, ended, row) in enumerate(runs):
+        files.append(results(
+            tmp_path, [{**ROW, "moid": f"vm-9{k}"},
+                       *([{"name": "web02", **({"status": row} if isinstance(row, str) else row)}] if row else [])],
+            f"batch-20261224-10000{k}.json", vcenter_uuid=HERE, batch_id=batch_id, **({} if ended else {"finished": None}),
+            **({"retry_of": files[-1].name, "retry_of_id": runs[k - 1][0]} if k else {})))
+    for k in missing:
+        files[k].unlink()
+    return files[-1]
+
+
+def checked_retry(server, monkeypatch, f, conflict, answers=(), problem=None):
+    """A retry of the run in this results file, up to and including the pre-flight checks, and its web02. With `answers`, a person is
+    there. `problem`: what is wrong with its host."""
+    asked = at_a_terminal(monkeypatch, *answers) if answers else []
+    opts = deploy.DeployOptions(profile=Profile(name="lab", host="vc.example.test"), interactive=bool(answers),
+                                manifest=Manifest(batch=BatchSpec(name_conflict=conflict)))
+    dep = batch.BatchDeployment(opts, batch.BatchOptions(retry_file=f))
+    equip(dep, server, "iso")
+    for check in ("_check_networks", "_check_slot_compat", "_check_host_load"):
+        monkeypatch.setattr(dep, check, lambda *a: None)
+    monkeypatch.setattr(dep, "_portgroup_vlans", dict)
+    dep.plan, dep.b.names, dep.assignment = plan_for(server), ["web01", "web02"], [(0, 1), (0, 2)]
+    dep.targets = [batch.Target(label="esx-a", host=dep.plan.host, cluster=None, pool=dep.plan.pool, pool_path="Resources",
+                                datastore=server.ds, problem=problem)]
+    dep.addresses = dep.hostname_pattern = None
+    dep.server_id, dep.slots = HERE, dep._make_slots(dep.plan, None)
+    dep._preflight()
+    return dep, dep.slots[-1], asked
+
+
+FIRST, SECOND, THIRD = (ONE, False, "not-started"), (TWO, True, "skipped"), (THREE, True, "skipped")
+KILLED = {  # the runs before the retry, and which of their files are missing
+    "the file does not know it": ([FIRST], ()), "it was being built": ([(ONE, False, "building")], ()),
+    "two runs ago": ([FIRST, SECOND], ()), "being built two runs ago": ([(ONE, False, "building"), SECOND], ()),
+    "three runs ago": ([FIRST, SECOND, THIRD], ()), "its file lacks the VM": ([(ONE, False, None), SECOND], ()),
+    "its file is missing": ([FIRST, SECOND], (0,)),
+    "the file after its own is missing": ([FIRST, SECOND, THIRD], (1,)), "both files are missing": ([FIRST, SECOND, THIRD], (0, 1)),
+}
+
+
+@pytest.mark.parametrize("conflict", ["skip", "next-free", "replace"])
+@pytest.mark.parametrize("runs, missing", KILLED.values(), ids=KILLED)
+def test_a_vm_that_a_killed_run_made_is_kept_unless_a_person_agrees(server, monkeypatch, tmp_path, runs, missing, conflict):
+    """That run's file can be older than the VM, which can be complete and in use. `next-free` built a second one beside it. `replace`
+    deleted it without a word that such a run had made it; in the second retry, with --yes, without a question. A retry that ran to
+    its end settles nothing: it left that VM alone. Nor does a file that is missing."""
+    server.add("vm-2", "web02", notes=of_batch(ONE))
+    dep, s, _asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, runs, missing), conflict)
+    assert s.replace_vm is None and s.plan.replace_vm is None and "(folder /Lab, host esx-a, ID vm-2)" in s.blockers[0], s.blockers
+    assert len(s.blockers) == 1
+    if conflict == "replace":
+        by = "an earlier run may have made 'web02'" if missing else "an earlier run, which did not finish, made 'web02'"
+        assert by in s.blockers[0] and "it may be complete" in s.blockers[0] and "delete it first" in s.blockers[0]
+        assert (f"the results file {dep.retry_gone}, which would say so, is missing" in s.blockers[0]) == bool(missing)
+        assert s.warnings == []  # not that it "will be DELETED"
+
+
+@pytest.mark.parametrize("answer", ["yes", "no"])
+@pytest.mark.parametrize("runs, missing", KILLED.values(), ids=KILLED)
+def test_a_person_is_told_that_the_vm_may_be_complete_before_it_is_replaced(
+        server, monkeypatch, tmp_path, capsys, runs, missing, answer):
+    server.add("vm-2", "web02", notes=of_batch(ONE))
+    question = "Delete and re-create the 1 existing VM(s) (web02)?"
+    dep, s, asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, runs, missing), "replace",
+                                  ("Deploy the 1 VM(s)", (question, answer)))
+    with pytest.raises(UserAborted) if answer == "no" else contextlib.nullcontext():
+        dep._review_plan()
+    assert asked[1].startswith(question) and (s.status == "ready") == (answer == "yes") and server.deleted == []
+    shown = " ".join(shown_before(question, capsys.readouterr().err).split())
+    assert "will be DELETED and re-created" in shown and "it may be complete" in shown
+    assert ("an earlier run may have made 'web02'" if missing else "an earlier run, which did not finish, made 'web02'") in shown
+    outcomes = [("unresolved", s.status, None), ("failed", batch.FAILED, "deleted"), ("completed", batch.DEPLOYED, "deleted")]
+    for recovery, s.status, s.replaced in outcomes[:1 if answer == "no" else 3]:  # it is there until it is really replaced
+        assert dep._row(s)["recovery"] == recovery
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["there is one to replace", "the name is free"])
+def test_a_person_does_not_get_a_second_vm_unasked_beside_one_with_another_name(server, monkeypatch, tmp_path, capsys, there):
+    """The killed run called its VM web02-2, and this retry replaces: it would make web02."""
+    server.add("vm-2", "web02-2", notes=of_batch(ONE))
+    if there:
+        server.add("vm-1", "web02", notes=of_batch(THREE))
+    f = earlier_runs(tmp_path, [(ONE, False, {"name": "web02-2", "pattern_name": "web02", "status": "building"})])
+    question = "Delete and re-create the 1 existing VM(s) (web02)?"
+    dep, s, _asked = checked_retry(server, monkeypatch, f, "replace", ("Deploy the 1 VM(s)", (question, "no")) if there else ("Cancel",))
+    assert (s.name, s.left, s.replace_vm is not None, bool(s.blockers)) == ("web02", "web02-2", there, not there)
+    with pytest.raises(UserAborted):
+        dep._review_plan()
+    shown = capsys.readouterr().err
+    assert "made 'web02-2' (folder /Lab, host esx-a, ID vm-2): it may be complete" in " ".join(
+        (shown_before(question, shown) if there else shown).split())
+
+
+def test_a_retry_that_replaces_looks_at_the_vm_it_would_delete_when_a_file_is_missing(server, monkeypatch, tmp_path):
+    """Whatever names the runs that are known gave their VMs."""
+    server.add("vm-1", "web02", notes=of_batch(THREE))
+    row = {"name": "web02-2", "pattern_name": "web02", "status": "failed"}
+    f = earlier_runs(tmp_path, [(ONE, False, row), (TWO, True, row)], missing=(0,))
+    _dep, s, _asked = checked_retry(server, monkeypatch, f, "replace")
+    assert s.replace_vm is None and "may have made 'web02' (folder /Lab, host esx-a, ID vm-1)" in s.blockers[0]
+
+
+@pytest.mark.parametrize("conflict, name, blocked, replaced", [
+    ("skip", "web02", True, False), ("next-free", "web02-2", False, False), ("replace", "web02", False, True)])
+@pytest.mark.parametrize("runs, missing, notes", [
+    ([FIRST], (), of_batch(TWO)), ([FIRST, SECOND], (), of_batch(THREE)), ([(ONE, True, "not-started")], (), of_batch(ONE)),
+    ([(ONE, True, "failed"), (TWO, True, "failed")], (), of_batch(ONE)), ([FIRST, SECOND], (0,), MARK)],
+    ids=["another batch made it", "another one, two runs", "the run has an end", "both runs have an end", "not made by a batch"])
+def test_every_other_vm_of_that_name_is_treated_as_before(
+        server, monkeypatch, tmp_path, runs, missing, notes, conflict, name, blocked, replaced):
+    server.add("vm-2", "web02", notes=notes)
+    dep, s, _asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, runs, missing), conflict)
+    assert (s.name, bool(s.blockers), s.replace_vm is not None) == (name, blocked, replaced)
+    assert "earlier run" not in str(s.warnings + s.blockers) and s.left is None and dep._row(s)["recovery"] == "recoverable"
+
+
+@pytest.mark.parametrize("missing", [(), (0,)], ids=["all files are there", "the first file is missing"])
+def test_a_vm_that_was_there_before_the_batch_does_not_stop_a_retry_that_builds_beside_it(server, monkeypatch, tmp_path, missing):
+    """The run before gave its VM another name, because it knew that this one is somebody else's."""
+    server.add("vm-1", "web02", notes=of_batch(THREE))
+    row = {"name": "web02-2", "pattern_name": "web02", "status": "failed"}
+    f = earlier_runs(tmp_path, [(ONE, False, {**row, "status": "not-started"}), (TWO, True, row)], missing)
+    _dep, s, _asked = checked_retry(server, monkeypatch, f, "next-free")
+    assert (s.name, s.blockers) == ("web02-2", [])
+
+
+UNVERIFIABLE = {  # what is wrong with the runs before: (the files' changes, the first run's and the second's)
+    "the second names no file": ({}, {"retry_of": None}), "the second names no batch": ({"batch_id": THREE}, {"retry_of_id": None}),
+    "the second has no end and no ID": ({"finished": "2026-12-24T10:00:00", "batch_id": None},
+                                        {"finished": None, "batch_id": None, "retry_of_id": None})}
+
+
+@pytest.mark.parametrize("conflict", ["next-free", "replace"])
+@pytest.mark.parametrize("changes", UNVERIFIABLE.values(), ids=UNVERIFIABLE)
+def test_runs_that_cannot_be_told_from_the_files_are_not_taken_for_settled(server, monkeypatch, tmp_path, changes, conflict):
+    server.add("vm-2", "web02", notes=of_batch(ONE))
+    second = earlier_runs(tmp_path, [FIRST, SECOND])
+    for f, change in zip((tmp_path / "batch-20261224-100000.json", second), changes, strict=True):
+        f.write_text(json.dumps({**json.loads(f.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+    _dep, s, _asked = checked_retry(server, monkeypatch, second, conflict)
+    assert s.replace_vm is None and s.name == ("web02" if conflict == "replace" else "web02-2") and s.left == "web02"
+    assert "an earlier run may have made 'web02'" in s.blockers[0] and "do not show every run before this one" in s.blockers[0]
+
+
+@pytest.mark.parametrize("runs, missing, kept", [
+    ([FIRST], (), True), ([FIRST, SECOND], (0,), True), ([(ONE, True, "failed")], (), False)],
+    ids=["a run has no end", "a file is missing", "all is known"])
+def test_a_vm_that_cannot_be_read_may_be_an_earlier_runs(server, monkeypatch, tmp_path, runs, missing, kept):
+    """Its Notes say which run made it, but its datastore is offline, for example."""
+    server.add("vm-2", "web02", notes=None, uuid=None)
+    _dep, s, _asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, runs, missing), "next-free")
+    assert (s.left, bool(s.blockers)) == (("web02", True) if kept else (None, False))
+    assert not kept or "it may be complete: it cannot be read" in s.blockers[0]
+
+
+@pytest.mark.parametrize("conflict", ["skip", "next-free", "replace"])
+@pytest.mark.parametrize("known", ["cleanup_failed", "unconfirmed"])
+@pytest.mark.parametrize("later", [[], [SECOND], [SECOND, THIRD]], ids=["the run before", "two runs ago", "three runs ago"])
+def test_a_vm_that_a_run_could_not_delete_or_lost_track_of_gets_no_second_one_beside_it(
+        server, monkeypatch, tmp_path, later, known, conflict):
+    """The first retry left it alone, and with that it was forgotten: the second one built web02-2. It is not complete, so `replace`
+    replaces it, as the user asked."""
+    server.add("vm-2", "web02", notes=of_batch(ONE))
+    f = earlier_runs(tmp_path, [(ONE, True, {"status": "failed", known: True}), *later])
+    dep, s, _asked = checked_retry(server, monkeypatch, f, conflict)
+    dep._skip([s] if s.blockers else [])
+    assert (s.name, bool(s.blockers), s.replace_vm is not None) == ("web02", conflict != "replace", conflict == "replace")
+    assert dep._row(s)["recovery"] == ("recoverable" if conflict == "replace" else "unresolved")
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["all files are there", "the first file is missing"])
+@pytest.mark.parametrize("conflict", ["skip", "next-free", "replace"])
+def test_what_a_killed_run_left_open_stays_open_in_every_later_retry(server, monkeypatch, capsys, conflict, missing):
+    """Each retry here runs to its end and writes its own file. That file said that web02 only has to be run again, and the next retry
+    knew no more than that."""
+    killed = started(server, monkeypatch, ["web01", "web02"])
+    server.add("vm-2", "web02", notes=of_batch(killed.batch_id))  # made after the last save
+    f, batches = killed.file.path, {killed.batch_id}
+    for generation in range(4):
+        dep, web02, _asked = checked_retry(server, monkeypatch, f, conflict)
+        assert web02.blockers and web02.replace_vm is None and dep.slots[0].blockers == [], generation
+        dep.file = batch.ResultsFile(f"batch-20261224-20000{generation}")  # each run starts at a time of its own
+        dep._skip([web02])
+        dep.slots[0].status, dep.slots[0].error = batch.FAILED, "the upload broke off"  # so there is something to retry
+        doc = dep._finish()
+        assert (doc["vms"][1]["name"], doc["vms"][1]["status"], doc["vms"][1]["recovery"]) == ("web02", "skipped", "unresolved")
+        assert "Not known what is on the server now: web02." in " ".join(capsys.readouterr().err.split())
+        if missing and generation == 0:
+            f.unlink()
+        f = Path(doc["results_file"])
+        batches.add(resultsfile.read(f)["batch_id"])
+    assert len(batches) == 5 and server.deleted == [] and "vm-2" in server.vms
+
+
+@pytest.mark.parametrize("conflict", ["skip", "next-free", "replace"])
+def test_a_later_retry_looks_for_that_vm_by_the_name_it_has(server, monkeypatch, tmp_path, conflict):
+    """`next-free` called it web02-2, because web02 is somebody else's. Each retry notes that name in its own file, also when it
+    leaves the VM out for another reason: once the first file is missing, nothing else leads to it."""
+    server.add("vm-1", "web02", notes=of_batch(THREE))
+    server.add("vm-2", "web02-2", notes=of_batch(ONE))
+    f = first = earlier_runs(tmp_path, [(ONE, False, {"name": "web02-2", "pattern_name": "web02", "status": "not-started"})])
+    for problem in (None, "esx-a is in maintenance mode", None):
+        dep, s, _asked = checked_retry(server, monkeypatch, f, conflict, problem=problem)
+        assert s.replace_vm is None and (problem or "'web02-2' (folder /Lab, host esx-a, ID vm-2)") in " ".join(s.blockers)
+        dep._skip(dep.slots)
+        doc = dep._finish()
+        assert [(r["name"], r["pattern_name"], r["recovery"]) for r in doc["vms"]] == [("web02-2", "web02", "unresolved")]
+        first.unlink(missing_ok=True)
+        f = Path(doc["results_file"])
+
+
+FIRST_ENDED = (ONE, True, "failed")
+AGAIN = {  # the runs so far, which one's file is given again, and which one was killed after it had made web02
+    "it was being built": ([FIRST_ENDED, (TWO, False, "building")], 0, TWO), "its file does not know it": (
+        [FIRST_ENDED, (TWO, False, "not-started")], 0, TWO), "its file says deployed": ([FIRST_ENDED, (TWO, False, "deployed")], 0, TWO),
+    "its file says problem": ([FIRST_ENDED, (TWO, False, "problem")], 0, TWO), "its file lacks it": ([FIRST_ENDED, (TWO, False, None)], 0, TWO),
+    "a retry of a retry": ([FIRST_ENDED, (TWO, True, "failed"), (THREE, False, "building")], 0, THREE),
+    "the file of a retry": ([FIRST_ENDED, (TWO, True, "failed"), (THREE, False, "building")], 1, THREE),
+    "a retry after it has an end": ([FIRST_ENDED, (TWO, False, "building"), (THREE, True, "skipped")], 0, TWO),
+    "the first run was made with 0.2.0": ([(None, True, "failed"), (TWO, False, "building")], 0, TWO)}
+
+
+@pytest.mark.parametrize("conflict", ["skip", "next-free", "replace"])
+@pytest.mark.parametrize("runs, given, killed", AGAIN.values(), ids=AGAIN)
+def test_the_same_command_after_a_killed_retry_leaves_its_vm_alone(server, monkeypatch, runs, given, killed, conflict):
+    """It names the file of the run before, which does not know the VMs of the retry that was killed: `next-free` built others beside
+    them, and `replace` deleted them, with --yes without a question. That retry's file is in the log folder."""
+    server.add("vm-2", "web02", notes=of_batch(killed))
+    earlier_runs(paths.log_dir(), runs)
+    f = paths.log_dir() / f"batch-20261224-10000{given}.json"
+    f.write_text(f.read_text(encoding="utf-8").replace('"deployed"', '"failed"'), encoding="utf-8")  # web01, so it is retried too
+    dep, s, _asked = checked_retry(server, monkeypatch, f, conflict)
+    assert s.replace_vm is None and s.left == "web02" and "(folder /Lab, host esx-a, ID vm-2)" in s.blockers[0]
+    assert conflict == "skip" or "an earlier run, which did not finish, made 'web02'" in s.blockers[0]
+    assert dep._row(s)["recovery"] == "unresolved"
+    assert [(x.name, x.blockers, x.left) for x in dep.slots[:-1]] == [("web01", [], None)]  # and that one is built
+
+
+def test_a_person_can_replace_the_vm_of_a_killed_retry_and_is_told(server, monkeypatch):
+    server.add("vm-2", "web02", notes=of_batch(TWO))
+    earlier_runs(paths.log_dir(), AGAIN["its file says deployed"][0])
+    question = "Delete and re-create the 1 existing VM(s) (web02)?"
+    dep, s, _asked = checked_retry(server, monkeypatch, paths.log_dir() / "batch-20261224-100000.json", "replace",
+                                   ("Deploy the 1 VM(s)", (question, "no")))
+    assert s.replace_vm is not None and "made 'web02' (folder /Lab, host esx-a, ID vm-2): it may be complete" in s.warnings[-1]
+    with pytest.raises(UserAborted):
+        dep._review_plan()
+
+
+@pytest.mark.parametrize("given", [0, 2], ids=["the first file again", "the last retry's"])
+def test_a_retry_that_says_unresolved_is_believed_when_the_killed_ones_file_is_gone(server, monkeypatch, given):
+    """The first retry was killed, the second one was given the first run's file again, and left that VM alone. Nothing but its file
+    says so now."""
+    server.add("vm-2", "web02", notes=of_batch(TWO))
+    first = earlier_runs(paths.log_dir(), [FIRST_ENDED])
+    results(paths.log_dir(), [{"name": "web02", "status": "skipped", "recovery": "unresolved"}], "batch-20261224-100002.json",
+            vcenter_uuid=HERE, batch_id=THREE, retry_of=first.name, retry_of_id=ONE)
+    for conflict in ("next-free", "replace"):
+        _dep, s, _asked = checked_retry(server, monkeypatch, paths.log_dir() / f"batch-20261224-10000{given}.json", conflict)
+        assert s.replace_vm is None and "an earlier run may have made 'web02'" in s.blockers[0], conflict
+        assert "do not show every run before this one" in s.blockers[0]
+
+
+def test_a_vm_that_was_left_alone_says_nothing_about_the_others(server, monkeypatch):
+    """web02 is the killed retry's. web01 is another batch's, and this one replaces it, as the user asked: the killed retry had it on
+    its list too, but did not make it."""
+    server.add("vm-1", "web01", notes=of_batch(FOUR))
+    server.add("vm-2", "web02", notes=of_batch(TWO))
+    first = {"retry_of": "batch-20261224-100000.json", "retry_of_id": ONE}
+    for k, (web01, web02, doc) in enumerate([
+            ("failed", {"status": "failed"}, {"batch_id": ONE}), ("not-started", {"status": "building"}, {"batch_id": TWO, "finished": None, **first}),
+            ("failed", {"status": "skipped", "recovery": "unresolved"}, {"batch_id": THREE, **first})]):
+        f = results(paths.log_dir(), [{"name": "web01", "status": web01}, {"name": "web02", **web02}], f"batch-20261224-10000{k}.json",
+                    vcenter_uuid=HERE, **doc)
+    dep, web02, _asked = checked_retry(server, monkeypatch, f, "replace")
+    assert (web02.replace_vm, web02.left) == (None, "web02") and dep.slots[0].replace_vm is not None
+    assert (dep.slots[0].blockers, dep.slots[0].left) == ([], None)
+
+
+@pytest.mark.parametrize("conflict, name, replaced", [("next-free", "web02-2", False), ("replace", "web02", True)])
+@pytest.mark.parametrize("other", [
+    {"retry_of_id": ONE, "finished": "2026-12-24T10:00:00"}, {}, {"retry_of_id": THREE}, {"retry_of_id": ONE, "vcenter_uuid": "*"},
+    {"retry_of_id": ONE, "name": "batch-20261221-100000.json"}, {"retry_of_id": ONE, "offline": True}],
+    ids=["a retry with an end", "another batch", "a retry of another batch", "a damaged file", "a file from days before", "no log folder"])
+def test_what_else_is_in_the_log_folder_changes_nothing(server, monkeypatch, tmp_path, other, conflict, name, replaced):
+    server.add("vm-2", "web02", notes=of_batch(TWO))
+    other = dict(other)
+    file, offline = other.pop("name", "batch-20261224-110000.json"), other.pop("offline", False)
+    results(paths.log_dir(), [{"name": "web02", "status": "deployed"}], file, **{"vcenter_uuid": HERE, "batch_id": TWO, "finished": None, **other})
+    if offline:
+        monkeypatch.setattr(logfiles, "log_dir", lambda: (_ for _ in ()).throw(OSError("the share is offline")))
+    _dep, s, _asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, [FIRST_ENDED]), conflict)
+    assert (s.name, s.replace_vm is not None, s.blockers, s.left) == (name, replaced, [], None)
+
+
+@pytest.mark.parametrize("missing", [(), (0,)], ids=["all files are there", "the first file is missing"])
+def test_the_notes_of_all_vms_are_read_only_when_a_killed_run_can_have_made_one(server, monkeypatch, tmp_path, missing):
+    monkeypatch.setattr(batch, "existing_vms", lambda *a: pytest.fail("there is no VM of that name"))
+    _dep, s, _asked = checked_retry(server, monkeypatch, earlier_runs(tmp_path, [FIRST, SECOND], missing), "skip")
+    assert (s.name, s.blockers) == ("web02", [])
+
+
 # ------------------------------------------------------------------------------------------ writing it
 def on_disk(dep):
     return json.loads(dep.file.path.read_text(encoding="utf-8"))
@@ -361,10 +709,12 @@ def test_a_killed_batch_can_be_deleted_from_what_it_saved(server, monkeypatch, t
     assert r.exit_code == 0 and server.deleted == ["vm-7"], r.output
 
 
-def test_the_vm_that_is_replaced_is_on_record_before_it_is_deleted(server, monkeypatch):
+@pytest.mark.parametrize("refused", [0, 4])  # so often, as Windows does while somebody reads the file
+def test_the_vm_that_is_replaced_is_on_record_before_it_is_deleted(server, monkeypatch, refused):
     server.add("vm-1", "web01")
     dep = started(server, monkeypatch, ["web01"])
-    seen = []
+    seen, refusals, replace = [], [PermissionError(13, "Access is denied")] * refused, os.replace
+    monkeypatch.setattr(batch.os, "replace", lambda *a: (_ for _ in ()).throw(refusals.pop()) if refusals else replace(*a))
     real = server.delete
     monkeypatch.setattr(batch.Deployment, "_destroy", lambda self, vm, what: (
         seen.append(on_disk(dep)["vms"][0]["replaced"]), real(vm)))
@@ -414,6 +764,193 @@ def test_a_save_that_fails_leaves_the_earlier_file_whole(monkeypatch, tmp_path, 
     assert last == tmp_path / "logs" / "batch-20261224-100000-2.json" and json.loads(last.read_text()) == {"n": 4}
 
 
+def test_a_save_that_waits_for_its_turn_writes_what_is_true_then(server, monkeypatch):
+    """Every build saves, and so does the batch itself: a state from before the wait would replace a newer one."""
+    dep, asked = started(server, monkeypatch, ["web01"]), threading.Event()
+    now, saver = dep._results, threading.Thread(target=dep.save_progress)
+    monkeypatch.setattr(dep, "_results", lambda *a: (asked.set(), now(*a))[1])
+    with dep.file.lock:
+        saver.start()
+        assert not asked.wait(0.2)
+        dep.slots[0].status = batch.BUILDING
+    saver.join()
+    assert asked.is_set() and on_disk(dep)["vms"][0]["status"] == "building"
+
+
+@pytest.fixture
+def saves(monkeypatch, tmp_path):
+    """A results file with a first content, on a clock set by hand. `made`: the new file of each try to replace it, `slept`: the
+    waits between the tries. `why`: the error of the first `times` tries with each new file."""
+    s = NS(now=1000.0, slept=[], made=[], why=None, times=99, replace=os.replace)
+
+    def replace(new, old):
+        s.made.append(new)
+        if s.why and s.made.count(new) <= s.times:
+            raise s.why
+        return s.replace(new, old)
+
+    monkeypatch.setattr(batch, "log_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr(batch.time, "monotonic", lambda: s.now)
+    monkeypatch.setattr(batch.time, "sleep", lambda seconds: s.slept.append(seconds))
+    monkeypatch.setattr(batch.os, "replace", replace)
+    s.file = batch.ResultsFile("batch-20261224-100000")
+    s.path = s.file.write(lambda: {"n": 1})
+    return s
+
+
+def test_a_refused_save_is_tried_again_soon_and_a_limited_number_of_times(saves, caplog):
+    """Windows refuses at once, and only while somebody has the file open. A pause of 30 seconds left out all that happened."""
+    f, saves.why = saves.file, PermissionError(13, "Access is denied")
+    for later, tries, waits in ((0, 5, True), (0.1, 1, False), (f.REFUSED_S - 0.05, 5, True), (0.1, 1, False)):
+        saves.now += later  # what happens before the batch makes up for it is tried once: builds do not wait one after the other
+        saves.made, saves.slept = [], []
+        assert f.write(lambda: {"n": 2}) is None and len(saves.made) == tries and (0 < sum(saves.slept) < 1) == waits
+        assert 0 < f.make_up_at - saves.now <= f.REFUSED_S <= 5
+    assert caplog.text.count("could not save the results file") == 1  # said once, not at every try
+    assert json.loads(saves.path.read_text()) == {"n": 1} and os.listdir(saves.path.parent) == [saves.path.name]
+    saves.why = None
+    assert f.write(lambda: {"n": 3}) == saves.path and json.loads(saves.path.read_text()) == {"n": 3} and f.make_up_at == 0
+
+
+def test_a_save_waits_for_a_virus_scanner_that_opens_every_new_file(saves):
+    """Windows refuses it then too. One that made another new file for each try would never get through."""
+    saves.why, saves.times = PermissionError(13, "Access is denied"), 2
+    assert saves.file.write(lambda: {"n": 2}) == saves.path and len(saves.made) == 3 and len(set(saves.made)) == 1
+    assert json.loads(saves.path.read_text()) == {"n": 2} and saves.file.make_up_at == 0
+
+
+def test_a_save_that_fails_otherwise_is_not_tried_again_before_the_pause_is_over(saves):
+    """A share that does not answer can take long at each try, and all builds wait for that: as before."""
+    f, saves.why = saves.file, OSError(28, "No space left on device")
+    for n in (1, 2):
+        assert f.write(lambda: {"n": 2}) is None and len(saves.made) == n and saves.slept == [] and f.make_up_at == 0
+        saves.now += f.PAUSE_S - 0.1
+        assert f.write(lambda: pytest.fail("not tried again right away")) is None
+        saves.now += 0.2
+
+
+def test_a_refused_save_is_made_up_for_while_nothing_else_happens(server, monkeypatch):
+    """The next one came only when another VM started, existed or ended, which can take many minutes. Here somebody reads the file
+    at the moment the only VM is made: once they are done, the file has the VM, long before the build ends."""
+    dep, replace, reader, seen = started(server, monkeypatch, ["web01"]), os.replace, [], {}
+    monkeypatch.setattr(batch.ResultsFile, "REFUSED_S", 0.01)
+    if os.name != "nt":  # Windows refuses it by itself
+        monkeypatch.setattr(batch.os, "replace", lambda *a: (
+            (_ for _ in ()).throw(PermissionError(13, "Access is denied")) if reader and not reader[0].closed else replace(*a)))
+
+    class Builder:
+        def __init__(self, parent, slot, release, uploads):
+            self.slot = slot
+
+        def build(self):
+            self.slot.vm_id, self.slot.vm_uuid = "vm-7", uuid_of("vm-7")
+            reader.append(dep.file.path.open("rb"))
+            with reader[0]:
+                dep.save_progress()
+                assert dep.file.make_up_at and on_disk(dep)["vms"][0]["moid"] is None
+            for _ in range(1000):
+                if not dep.file.make_up_at:
+                    break
+                threading.Event().wait(0.01)
+            seen.update(on_disk(dep)["vms"][0])
+            self.slot.status = batch.DEPLOYED
+
+    monkeypatch.setattr(batch, "VmBuilder", Builder)
+    dep._execute()
+    assert (seen["status"], seen["moid"]) == ("building", "vm-7") and on_disk(dep)["vms"][0]["status"] == "deployed"
+
+
+class OneBuild:
+    """Stands in for the build of a batch's only VM, on a clock set by hand: the VM exists after a moment, and another program opens
+    the results file then, for `held` seconds. The build lasts until the file is right again, or for `lasts` seconds."""
+
+    def __init__(self, dep, monkeypatch, held, lasts):
+        self.dep, self.now, self.held, self.lasts, self.free, self.right = dep, 1000.0, held, lasts, 0.0, None
+        self.waits, self.tries, self.made, self.over = [], [], threading.Event(), threading.Event()
+        replace, save, wait, build = os.replace, dep.save_progress, batch.wait, self
+
+        def refused(new, old):
+            self.tries.append(self.over.is_set())
+            if self.now < self.free:
+                raise PermissionError(13, "Access is denied")
+            replace(new, old)
+
+        def timed():
+            before = self.now
+            save()
+            self.waits.append(self.now - before)
+
+        def passes(pending, timeout, return_when):
+            assert self.made.wait(10)
+            if self.right is None and on_disk(dep)["vms"][0]["moid"]:
+                self.right = self.now
+            if self.right is None and self.now < self.free - self.held + self.lasts:
+                self.now += timeout
+                return set(), pending
+            self.over.set()
+            return wait(pending, return_when=return_when)
+
+        class Builder:
+            def __init__(self, parent, slot, release, uploads):
+                self.slot = slot
+
+            def build(self):
+                self.slot.vm_id, self.slot.vm_uuid = "vm-7", uuid_of("vm-7")
+                build.free = build.now + build.held
+                dep.save_progress()
+                build.made.set()
+                assert build.over.wait(10)
+                self.slot.status = batch.DEPLOYED
+
+        monkeypatch.setattr(batch.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(batch.time, "sleep", lambda seconds: setattr(self, "now", self.now + seconds))
+        monkeypatch.setattr(batch.os, "replace", refused)
+        monkeypatch.setattr(batch, "keep_alive", lambda conn: None)
+        monkeypatch.setattr(dep, "save_progress", timed)
+        monkeypatch.setattr(batch, "wait", passes)
+        monkeypatch.setattr(batch, "VmBuilder", Builder)
+        dep._execute()
+
+
+@pytest.mark.parametrize("held", [0.5, 3, 10, 60])
+def test_the_file_is_right_again_soon_after_another_program_lets_go(server, monkeypatch, held):
+    """What the tries are laid out for, on a disk that takes no time: within 3 seconds, and no save holds up a build for more than
+    one. That is a target, not a promise: a slow disk, a busy computer or a share can add to it."""
+    b = OneBuild(started(server, monkeypatch, ["web01"]), monkeypatch, held, lasts=held + 30)
+    assert b.right is not None and b.right - b.free <= 3 and max(b.waits) <= 1, (b.right, b.free, b.waits)
+
+
+def test_a_batch_whose_last_vm_has_ended_does_not_go_on_saving(server, monkeypatch):
+    """Its end is saved next, by itself. The file is still open here, so that a save is due."""
+    dep = started(server, monkeypatch, ["web01"])
+    b = OneBuild(dep, monkeypatch, held=1000, lasts=20)
+    assert dep.file.make_up_at and b.right is None and b.tries.count(False) > 5
+    assert b.tries.count(True) <= 5  # those of the build itself, as it ends
+    b.now, before = b.now + 100, len(b.tries)  # long due
+    monkeypatch.setattr(batch, "wait", lambda pending, **kw: (pending, set()))
+    dep.slots[0].status = "ready"
+    monkeypatch.setattr(dep, "_build_one", lambda *a: None)
+    dep._execute()
+    assert len(b.tries) == before
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_nothing_is_saved_after_the_end_of_the_batch(server, monkeypatch, held):
+    """A save that was still due, or a late one, would take the end out of the file again: as if the batch had not finished. `held`:
+    the first file is still open, and the end is in a new one."""
+    dep, replace = started(server, monkeypatch, ["web01"]), os.replace
+    first = dep.file.path
+    dep.slots[0].status, dep.slots[0].vm_id, dep.file.make_up_at = batch.DEPLOYED, "vm-3", 1.0
+    with monkeypatch.context() as m:
+        if held:
+            m.setattr(batch.os, "replace", lambda new, old: (_ for _ in ()).throw(PermissionError(13, "Access is denied")))
+        last = Path(dep._finish()["results_file"])
+    assert (last == first) == (not held) and resultsfile.finished(resultsfile.read(last)) and batch.os.replace is replace
+    before = {f.name: f.read_bytes() for f in first.parent.iterdir()}
+    dep.slots[0].status = batch.BUILDING
+    assert dep.save_progress() is None and {f.name: f.read_bytes() for f in first.parent.iterdir()} == before
+
+
 def test_a_full_disk_leaves_no_half_a_file(monkeypatch, tmp_path):
     monkeypatch.setattr(batch, "log_dir", lambda: tmp_path / "logs")
     monkeypatch.setattr(batch, "default_log_dir", lambda: tmp_path / "logs")
@@ -431,8 +968,8 @@ def test_a_batch_that_cannot_save_says_so_before_it_starts(server, monkeypatch, 
 @pytest.mark.parametrize("held", [False, True])
 def test_saving_from_several_builds_at_once_keeps_the_file_whole(server, monkeypatch, caplog, held):
     """Whoever reads the file meanwhile finds all VMs in it. Windows does not replace a file that is open: there, a save that meets a
-    reader is left out, and so are those of the next 30 seconds (PAUSE_S). The end of the batch is saved all the same: in a new file
-    if the first one is still open (`held`)."""
+    reader at every try is left out, and made up for once nobody reads. The end of the batch is saved all the same: in a new file if
+    the first one is still open (`held`)."""
     names = [f"web{k:02}" for k in range(20)]
     dep, problems, done = started(server, monkeypatch, names), [], threading.Event()
     first = dep.file.path
@@ -465,7 +1002,10 @@ def test_saving_from_several_builds_at_once_keeps_the_file_whole(server, monkeyp
     watcher.join()
     left_out = "could not save the results file" in caplog.text
     assert problems == [] and (not left_out or os.name == "nt")
-    assert left_out or {r["status"] for r in on_disk(dep)["vms"]} == {"deployed"}
+    for _ in range(100):  # the batch's main loop does this every few seconds (another program may look at the file here too)
+        if dep.file.make_up_at:
+            dep.save_progress()
+    assert {r["status"] for r in on_disk(dep)["vms"]} == {"deployed"} and not dep.file.make_up_at
 
     with first.open("rb") if held else contextlib.nullcontext(), monkeypatch.context() as m:
         if held and os.name != "nt":  # Windows refuses it by itself

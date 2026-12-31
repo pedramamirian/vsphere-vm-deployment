@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import limits, results
@@ -55,6 +55,30 @@ def stamp_of(f: Path) -> datetime | None:
         return datetime.strptime(m.group(1), "%Y%m%d-%H%M%S") if m else None
     except ValueError:
         return None
+
+
+def later_retries(runs: list[tuple[Path, dict]]) -> list[dict]:
+    """The retries in the log folder that these runs (results.with_earlier) do not lead back to: of one of them, and of such a
+    retry. The usual case: a retry was killed, and the same command is given again, with the file of the run before."""
+    try:
+        files = batch_files()
+    except OSError:  # a share that is offline
+        return []
+    first, found = stamp_of(runs[-1][0]), []
+    known = {doc["batch_id"] for _f, doc in runs if doc.get("batch_id")}
+    family, no_id = set(known), {f.name for f, doc in runs if not doc.get("batch_id")}  # 0.2.0 wrote no IDs
+    for f in reversed(files):  # the oldest first: a retry comes after the run that it retried
+        if first and (stamp_of(f) or first) < first - timedelta(days=1):  # a day: the clocks of two computers differ
+            continue
+        try:
+            doc = results.read(f)
+        except ConfigError:  # damaged: `vmdeploy logs` says so
+            continue
+        of = doc.get("retry_of_id")
+        if (of in family if of else doc.get("retry_of") in no_id) and doc.get("batch_id") not in known:
+            family.add(doc.get("batch_id") or "")
+            found.append(doc)
+    return found
 
 
 @dataclass

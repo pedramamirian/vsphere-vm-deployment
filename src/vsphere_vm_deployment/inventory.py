@@ -535,6 +535,7 @@ class ExistingVM:
     marked: bool  # its Notes carry vmdeploy's marker
     uuid: str | None  # its instance UUID; None: not readable
     freed: dict[str, int] | None = None  # datastore ID -> bytes its deletion frees there; None: not known
+    batch: str = ""  # the ID of the batch that its Notes name
 
     @property
     def moid(self) -> str:
@@ -556,7 +557,8 @@ def existing_vm(vm, props: dict, *dcs: DatacenterInventory) -> ExistingVM:
         folder=next((path for dc in dcs for path, obj in dc.folders.items()
                      if getattr(obj, "_moId", None) == folder_id), "?") if folder_id else "?",
         host=next((h.name for dc in dcs for h in dc.hosts.values() if h.moid == host_id), "?"),
-        marked=vmnotes.is_marked(props.get("config.annotation")), uuid=props.get("config.instanceUuid") or None)
+        marked=vmnotes.is_marked(props.get("config.annotation")), uuid=props.get("config.instanceUuid") or None,
+        batch=vmnotes.field(props.get("config.annotation"), "batch"))
 
 
 def existing_vms(conn: Connection, dc: DatacenterInventory, names: set[str]) -> dict[str, list[ExistingVM]]:

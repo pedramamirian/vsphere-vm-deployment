@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 
 from . import limits
@@ -221,3 +222,18 @@ def with_earlier(f: Path) -> tuple[list[tuple[Path, dict]], str | None]:
                                    f"{by.name} itself are used then.")
         runs.append((prev, first))
     return runs, None
+
+
+NOT_ALL_RUNS = "the results files do not show every run before this one"
+
+
+def unknown_run(runs: list[tuple[Path, dict]], gone: str | None) -> str | None:
+    """Why there can be an earlier run that is not among these (both as with_earlier returns them), or None: they lead back
+    to the first. Such a run can have made VMs of this batch too."""
+    docs = [doc for _f, doc in runs]
+    if gone:
+        return f"the results file {gone}, which would say so, is missing"
+    if (docs[-1].get("retry_of_id") or any(doc.get("retry_of_id") != prev.get("batch_id") for doc, prev in pairwise(docs))
+            or any(not finished(doc) and not doc.get("batch_id") for doc in docs)):
+        return NOT_ALL_RUNS
+    return None

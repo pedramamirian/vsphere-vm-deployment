@@ -411,8 +411,23 @@ The file is created after the review, before the first change, and replaced as a
 when a VM starts (`building`), when its ID is known, when it ends, and when the VM it replaces is about to be deleted. Its
 `finished` stays empty until the end. A file without that entry is not taken for finished either: every version that writes
 these files writes it. A save that fails is logged and tried again later; the last one falls back to a new
-file. A run that is killed therefore leaves what it knew: not a VM whose creation the server had not confirmed yet. A
-`building` VM is retried only when no VM of its name is there, and never next to it under another name.
+file, and nothing is saved after it. Windows refuses the rename while another program has the file open: it is tried a few
+times, then again from the batch's main loop (not while that asks what Ctrl+C is to do), not only at the next event. (If it
+has the temporary file open for longer, that one can stay, hidden. Nothing reads it.) A run that is killed therefore leaves
+what it knew: not a VM whose creation the server had not confirmed yet, or that came after the last save that worked.
+
+So a VM that such a file calls `building` or `not-started` may be complete. Its Notes name the run that made it. As long as it
+is there, no retry builds another one next to it, and only a person replaces it, who is told. A retry that ends settles
+nothing: it left that VM alone, and its own file says `unresolved` for it, under the name it has. This is why a retry looks at
+every run back to the first. When one of their files is missing, or they do not show which batches there were, a VM that names
+a batch they do not know is treated the same way. One that names no batch is not: since 0.3.0, the first version whose killed
+runs leave a file, every batch notes its ID in its VMs. A run that ended but could not delete a VM, or lost track of it, left
+one that is not complete: no second one next to it either, but `replace` replaces it.
+
+A retry also looks in the log folder for other retries of the runs before it. The usual case: a retry is killed, and the same
+command is given again, with the older file. What the killed one made is left alone then too, also what its file calls
+`deployed`. What a later retry that ended deployed is not: with the older file it is on the list again, and `replace`
+replaces it. A file that is somewhere else, or damaged, is not found.
 
 A results file is input like any other: it can be damaged, edited, or another person's. `results.read` takes it as a whole
 or refuses it, before signing in: known statuses, IDs, addresses and times of the right form, no ID twice. `retry_of` counts
@@ -435,8 +450,8 @@ VMs are found by their ID in one read per datacenter, so a VM renamed since is s
 without an ID is listed with the `vmdeploy destroy` command for it. Each VM is read again right before it is deleted
 (same name, folder, instance UUID and marker as in the confirmed list). Only VMs whose Notes carry the vmdeploy
 marker and name the file's `batch_id` are deleted (neither names one: a batch of 0.2.0); VMs already gone are skipped. Deletions run one after another; a failure does not stop the
-others (exit code 4 when some were not deleted). Added after the first real-vCenter run, where cleaning up six
-VMs took six sign-ins.
+others (exit code 4 when some were not deleted, or when a run that was retried did not finish: its file can lack some). Added
+after the first real-vCenter run, where cleaning up six VMs took six sign-ins.
 
 ### Exit codes
 
