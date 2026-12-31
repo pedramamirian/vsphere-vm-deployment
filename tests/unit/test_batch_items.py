@@ -317,7 +317,7 @@ def test_an_unattended_retry_never_uses_a_manifest_that_changed_since(server, re
     """What `--yes` confirms is the run of then. The manifest it names may say anything by now."""
     man = tmp_path / "web.yaml"
     man.write_text(MANIFEST, encoding="utf-8")
-    sha = hashlib.sha256(MANIFEST.encode()).hexdigest()
+    sha = hashlib.sha256(man.read_bytes()).hexdigest()  # of the file, not of the text: Windows writes other line ends
     row = [{"name": "web-1", "status": "failed"}]
     f = results(tmp_path, row, manifest=str(man), manifest_sha256=sha)
     assert "reached the batch" in said(run("deploy", "--retry-failed", f, "--yes"))

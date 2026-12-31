@@ -9,6 +9,7 @@ import contextlib
 import json
 import threading
 import zlib
+from itertools import pairwise
 from types import SimpleNamespace as NS
 
 import pytest
@@ -429,7 +430,17 @@ def test_the_list_of_a_batchs_vms_is_readable_in_80_columns(server, monkeypatch,
     rows = [{**ROW, "name": "bt-fail-1"}, {**ROW, "name": "bt-fail-3", "moid": "vm-3"}]
     r = run("destroy", "--batch", results(tmp_path, rows, vcenter_uuid=HERE), "--yes")
     assert server.deleted == ["vm-1"] and r.exit_code == 4
-    assert "bt-fail-1-renamed (was" in said(r) and "not deployed by vmdeploy" in said(r), r.output
+    titles, *lines = r.output.partition("Deleted '")[0].splitlines()[1:]
+    starts, listed = [titles.index(title) for title in titles.split()], []
+    for line in lines:
+        cells = [line[a:b].strip() for a, b in pairwise([*starts, None])]
+        if cells[2]:  # it has a host: another VM
+            listed.append(cells)
+        else:  # a cell goes on here. Where it breaks is up to the console: older Windows ones have a column less
+            listed[-1] = [f"{above} {cell}".strip() for above, cell in zip(listed[-1], cells, strict=True)]
+    assert titles.split() == ["VM", "Folder", "Host", "Power", "Action"] and max(len(x) for x in (titles, *lines)) <= 80, r.output
+    assert listed == [["bt-fail-1-renamed (was bt-fail-1)", "/", "esx-a", "on", "delete"],
+                      ["bt-fail-3", "/", "esx-a", "on", "not deployed by vmdeploy (its Notes have no vmdeploy marker)"]], r.output
 
 
 def test_a_vm_the_file_has_no_id_for_is_listed_not_deleted(server, tmp_path):

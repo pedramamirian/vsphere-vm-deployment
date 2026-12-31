@@ -189,9 +189,11 @@ def test_at_a_terminal_prune_deletes_only_what_was_chosen_and_agreed_to(server, 
     server.p = ui.Prompter(interactive=True)
     cli.images_prune(yes=False, delete_unused=False)
     assert "Empty vmdeploy-iso/ folder(s): [ds2] vmdeploy-iso" in shown_before(FOLDERS, server.shown())
-    listed = [[cell.strip() for cell in line[1:-1].split("│")] for line in server.out.getvalue().partition(WHICH)[0].splitlines() if line.startswith("│")]
-    assert listed == [["esx1", "[ds1] vmdeploy-iso/old.iso", "10 bytes", "no VM"], ["esx1", "[ds1] vmdeploy-iso/used.iso", "10 bytes", "db01"],
-                      ["esx1", COPY, "10 bytes", "no VM"]]
+    # with its titles: most consoles draw them between heavy lines, older Windows ones between the same lines as the rest
+    listed = [[cell.strip() for cell in line[1:-1].replace("┃", "│").split("│")]
+              for line in server.out.getvalue().partition(WHICH)[0].splitlines() if line[:1] in ("│", "┃")]
+    assert listed == [["Where", "ISO copy", "Size", "Used by"], ["esx1", "[ds1] vmdeploy-iso/old.iso", "10 bytes", "no VM"],
+                      ["esx1", "[ds1] vmdeploy-iso/used.iso", "10 bytes", "db01"], ["esx1", COPY, "10 bytes", "no VM"]]
     assert server.deleted == ([COPY] if agreed else []) and ("ds2" in emptied) == agreed
 
 

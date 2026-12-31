@@ -2121,8 +2121,9 @@ def test_setup_on_a_vcenter_lists_every_permission_before_it_asks(cli, setup_ser
                  "--datastore", "ds1", "--network", "net", "--image-datastore", "all", "--new-profile", "svc", "--no-remember",
                  answers=[("Create this access?", answer)])
     plan, (shown, _question, _after) = shown_before("Create this access?", out), r.output.partition("Create this access?")
-    rows = [tuple(cell.strip() for cell in line[1:-1].split("│")) for line in shown.splitlines() if line.startswith("│")]
-    assert rows == [row[:3] for row in LISTED], r.output
+    # with its titles: most consoles draw them between heavy lines, older Windows ones between the same lines as the rest
+    rows = [tuple(cell.strip() for cell in line[1:-1].replace("┃", "│").split("│")) for line in shown.splitlines() if line[:1] in ("│", "┃")]
+    assert rows == [("Granted on", "Role", "Also applies to objects inside"), *(row[:3] for row in LISTED)], r.output
     allowed = documented_roles()
     for text in (f"Account: {SVC}", f"Role {ROLE}: {len(allowed[ROLE])} deploy privileges (docs/least-privilege.md lists them)",
                  f"Could not check whether {SVC} already has rights through a group or a permission higher up",

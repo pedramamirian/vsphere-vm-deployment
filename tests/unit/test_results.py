@@ -1,6 +1,7 @@
 """A batch's results file decides what is deleted and deployed later. Reading one: damaged, edited, somebody else's,
 naming other files. Writing one: what it says while the batch runs, and when the batch is killed at any moment."""
 
+import contextlib
 import copy
 import json
 import os
@@ -427,23 +428,54 @@ def test_a_batch_that_cannot_save_says_so_before_it_starts(server, monkeypatch, 
     assert "The results file cannot be written now" in capsys.readouterr().err
 
 
-def test_saving_from_several_builds_at_once_keeps_the_file_whole(server, monkeypatch):
-    dep = started(server, monkeypatch, [f"web{k:02}" for k in range(20)])
-    problems = []
+@pytest.mark.parametrize("held", [False, True])
+def test_saving_from_several_builds_at_once_keeps_the_file_whole(server, monkeypatch, caplog, held):
+    """Whoever reads the file meanwhile finds all VMs in it. Windows does not replace a file that is open: there, a save that meets a
+    reader is left out, and so are those of the next 30 seconds (PAUSE_S). The end of the batch is saved all the same: in a new file
+    if the first one is still open (`held`)."""
+    names = [f"web{k:02}" for k in range(20)]
+    dep, problems, done = started(server, monkeypatch, names), [], threading.Event()
+    first = dep.file.path
+
+    def read():
+        for left in reversed(range(1000)):
+            try:
+                assert [r["name"] for r in resultsfile.read(first)["vms"]] == names
+            except (AssertionError, ConfigError) as e:
+                if left and os.name == "nt" and isinstance(e.__context__, PermissionError):
+                    continue  # it is being replaced: for that moment, Windows lets nobody open it
+                problems.append(e)
+            return
+
+    def watch():
+        while not (done.is_set() or problems):
+            read()
 
     def build(s):
         for status in (batch.BUILDING, batch.DEPLOYED):
             s.status = status
             dep.save_progress()
-            try:
-                resultsfile.read(dep.file.path)
-            except ConfigError as e:
-                problems.append(e)
+            read()
 
     threads = [threading.Thread(target=build, args=(s,)) for s in dep.slots]
-    [t.start() for t in threads]
+    watcher = threading.Thread(target=watch, daemon=True)
+    [t.start() for t in (watcher, *threads)]
     [t.join() for t in threads]
-    assert problems == [] and {r["status"] for r in on_disk(dep)["vms"]} == {"deployed"}
+    done.set()
+    watcher.join()
+    left_out = "could not save the results file" in caplog.text
+    assert problems == [] and (not left_out or os.name == "nt")
+    assert left_out or {r["status"] for r in on_disk(dep)["vms"]} == {"deployed"}
+
+    with first.open("rb") if held else contextlib.nullcontext(), monkeypatch.context() as m:
+        if held and os.name != "nt":  # Windows refuses it by itself
+            m.setattr(batch.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError(13, "Access is denied")))
+        doc = dep._finish()
+    last = first.with_name(f"{first.stem}-2.json") if held else first
+    end = resultsfile.read(last)
+    assert {**end, "results_file": str(last)} == json.loads(json.dumps(doc)) and resultsfile.finished(end)
+    assert [(r["name"], r["status"]) for r in end["vms"]] == [(name, "deployed") for name in names]
+    assert resultsfile.finished(resultsfile.read(first)) == (not held)  # whole too, but without the end if that is in a new file
 
 
 def test_what_a_batch_writes_is_what_the_reader_accepts(server, monkeypatch, tmp_path):
