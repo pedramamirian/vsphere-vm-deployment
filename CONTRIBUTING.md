@@ -14,9 +14,6 @@ VCSIM_BIN=/path/to/vcsim pytest                         # plus end-to-end tests 
 ruff check src tests
 ```
 
-The branch `main` is the released version. 0.3.0, which is not released yet, is on the branch `version-0.3.0`: to work on
-it, run `git switch version-0.3.0` right after `cd vsphere-vm-deployment`.
-
 On Windows, if PowerShell blocks `activate`, call the venv's programs directly instead:
 `.venv\Scripts\python.exe -m pip install -e ".[dev]"`, then `.venv\Scripts\python.exe -m pytest -m "not vcsim"`.
 If `pip install` fails building PyYAML (common on a Python release newer than PyYAML's wheels), see

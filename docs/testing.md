@@ -2,14 +2,13 @@
 
 ## Status of 0.3.0
 
-0.3.0 is not released yet. What had been run on it by 28 December 2026:
+What has been run on 0.3.0, as of 31 December 2026:
 
 | Tests | State |
 |---|---|
-| Unit tests that need no network | Pass, on macOS with Python 3.14 |
-| Unit tests that need a local test server, and the end-to-end tests against the simulator (as vSphere 8.0.3) | Passed on an earlier state of 0.3.0, except for one that was skipped. The program and some of these tests have changed since, so they have to be run again |
+| Unit tests | Passed in CI, on Windows, macOS and Linux with Python 3.11 to 3.15. On Windows, 5 were skipped: they need files or permission bits that Windows does not have |
+| The end-to-end tests against the simulator (as vSphere 8.0.3) | Passed in CI, on Linux with Python 3.13. One was skipped: the simulator does not report privileges |
 | The end-to-end tests with the simulator as vSphere 9.0 | Not run yet |
-| Windows, Linux and the other Python versions | Not run yet |
 | The [checklist](#real-environment-checklist) below, on a real vCenter Server and ESXi host | Not run yet. The [results](#results) are those of 0.2.0 and the versions before it |
 
 What is different in 0.3.0 is in the README: [Behavior changes in 0.3.0](../README.md#behavior-changes-in-030).

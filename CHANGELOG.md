@@ -3,7 +3,7 @@
 vsphere-vm-deployment is in active development (alpha). Each release below lists what changed; what is planned
 next is in the README's [Known limitations and roadmap](README.md#known-limitations-and-roadmap).
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-31)
 
 Safer deletion: what may delete a VM, which VM, and what an interruption leaves behind. And checks that fail closed: a
 checksum, a role's owner, a backup password or a read that is missing or does not match is never taken as fine.

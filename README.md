@@ -27,10 +27,10 @@ plan, and then deploys with live progress bars.
 ╰────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-> **Status: alpha, in active development. This is 0.3.0, which is not released yet.** It is stricter than 0.2.0 about what
-> it deletes, replaces and trusts, so scripts may need a change: see
-> [Behavior changes in 0.3.0](#behavior-changes-in-030). Every release is listed in the [changelog](CHANGELOG.md), and
-> what is planned next in [Known limitations and roadmap](#known-limitations-and-roadmap).
+> **Status: alpha, in active development (0.3.0).** 0.3.0 is stricter than 0.2.0 about what it deletes, replaces and trusts,
+> so scripts may need a change: see [Behavior changes in 0.3.0](#behavior-changes-in-030). Every release is listed in the
+> [changelog](CHANGELOG.md), and what is planned next in
+> [Known limitations and roadmap](#known-limitations-and-roadmap).
 >
 > 0.2.0 was tested against real vCenter Server 8.0.3 and ESXi 8.0.3 environments (through vCenter and directly to a
 > host). **0.3.0 has not been tested on a real server yet**: see its [testing status](docs/testing.md#status-of-030). The
@@ -214,10 +214,9 @@ terminal app. Every command in this README is typed there and run with Enter.
 
 Pick **one** of the two ways.
 
-> **0.3.0 is not released yet: the commands below install 0.2.0**, while this README describes 0.3.0. To try 0.3.0 before
-> its release, add `@version-0.3.0` to the end of the address (option A), or run `git switch version-0.3.0` right after
-> `cd vsphere-vm-deployment` (option B). It has [not been tested on a real server yet](docs/testing.md#status-of-030). If
-> vmdeploy is installed already, see [Update or uninstall](#update-or-uninstall).
+> **The commands below install 0.3.0.** It has [not been tested on a real server yet](docs/testing.md#status-of-030). 0.2.0
+> was, but it is less strict about what it deletes, replaces and trusts. If vmdeploy is installed already, or if you want
+> 0.2.0 instead, see [Update or uninstall](#update-or-uninstall).
 
 **A. With pipx (recommended for most people).** pipx keeps the tool separate from everything else on your
 computer and makes `vmdeploy` available in every terminal:
@@ -240,8 +239,8 @@ pip install -e .
 vmdeploy --version
 ```
 
-You should see `vsphere-vm-deployment 0.2.0`, or `0.3.0` if you chose that. This installs the `vmdeploy` command
-(also available as `vsphere-vm-deploy`).
+You should see `vsphere-vm-deployment 0.3.0`. This installs the `vmdeploy` command (also available as
+`vsphere-vm-deploy`).
 
 With option B, the `vmdeploy` command only exists while the virtual environment is **activated** (your prompt
 starts with `(.venv)`). In a new terminal, `cd` into the folder and activate it again first.
@@ -316,15 +315,18 @@ Updating or uninstalling keeps your profiles, remembered certificates and keycha
 [Where things are stored](#where-things-are-stored) to remove them too). After an update, the
 [CHANGELOG](CHANGELOG.md) lists what changed.
 
-**Switching to 0.3.0 before its release, and back.** An update stays on what you installed: the released version, or the
-branch `version-0.3.0`, also after the release of 0.3.0. With option A, this switches:
+**Installing 0.2.0 instead, or going back to it.** 0.2.0 stays available under its tag, `v0.2.0`. With option A, this switches:
 
 ```bash
-pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment@version-0.3.0   # to 0.3.0
-pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment                 # to the released version
+pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment@v0.2.0   # to 0.2.0
+pipx install --force git+https://github.com/pedramamirian/vsphere-vm-deployment          # to the newest version
 ```
 
-With option B, run `git fetch`, then `git switch version-0.3.0` or `git switch main` in the folder, and update as above.
+With option B, run `git fetch --tags` and `git switch --detach v0.2.0` in the folder, then `pip install -e .` in the
+activated venv. For the newest version, run `git switch main` there, then update as above.
+
+An update stays on the version or branch that you installed. So if you installed 0.3.0 from the branch `version-0.3.0`
+before its release, switch to the newest version once.
 
 Both versions use the same profiles, remembered certificates and logs. Going back to 0.2.0 after using 0.3.0 has not been
 tested. Its less strict rules apply again then, and its `access setup` and `access remove` delete the record of the roles and
@@ -332,7 +334,7 @@ permissions that 0.3.0 set, so 0.3.0 may [not recognise them](#when-a-role-is-no
 
 ### Behavior changes in 0.3.0
 
-**0.3.0 is not released yet and has not been tested on a real vCenter or ESXi host** ([status](docs/testing.md#status-of-030)).
+**0.3.0 has not been tested on a real vCenter or ESXi host yet** ([status](docs/testing.md#status-of-030)).
 
 **What stays the same.** Every command, image source, preset and manifest setting of 0.1.0 and 0.2.0 is still there, and so is
 every option but one (`access remove --delete-user`). Your profiles, saved passwords, remembered certificates and downloaded
