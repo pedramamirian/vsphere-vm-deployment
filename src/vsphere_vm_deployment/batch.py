@@ -180,7 +180,8 @@ class Slot:
     warnings: list[str] = field(default_factory=list)
     clash: bool = False
     replace_vm: ExistingVM | None = None
-    left: str | None = None  # the name of a VM that an earlier run left for it: somebody has to look at that one first
+    left: list[str] = field(default_factory=list)  # VMs that other runs left for it, by name: somebody has to look at them first
+    unresolved: bool = False  # what became of one of them is not known
     status: str = "ready"  # ready, building, then deployed | problem | failed | skipped | not-started
     step: str | None = None
     error: str | None = None
@@ -188,7 +189,8 @@ class Slot:
     kept: bool = False
     created: bool = False  # a VM was created before it failed (and was then deleted, unless kept)
     cleanup_failed: bool = False  # deleting that half-built VM failed: it is still there (destroy --batch lists it)
-    unconfirmed: bool = False  # interrupted while it was created, and the server could not say whether it exists
+    unconfirmed: bool = False  # interrupted while it was created, and the server could not say whether it exists; or its
+    #   build ended without a result
     folder_left: dict | None = None  # its folder on the datastore, unless that is known to be gone (Deployment.folder_left)
     vm_id: str | None = None  # its ID and instance UUID, from the moment it exists: what destroy --batch goes by
     vm_uuid: str | None = None
@@ -217,7 +219,8 @@ class BatchDeployment(Deployment):
         self.retry_gone: str | None = None  # the earlier run's file that is not there any more
         self.retry_notes: list[str] = []  # for the review
         self.half_built: dict[str, str] = {}  # pattern name -> name of the VMs that run may have left incomplete
-        self.known_runs: list[dict] = []  # what the files say of retry_runs, and of later retries of those
+        self.other_retries: list[tuple[Path, dict]] = []  # retries of those that the file that is retried does not know of
+        self.known_runs: list[dict] = []  # what the files of all of them say
         self.unknown_run: str | None = None  # why there can be an earlier run that is not in retry_runs
         if bopts.retry_file:
             self.retry_runs, self.retry_gone = results.with_earlier(Path(bopts.retry_file))
@@ -228,7 +231,8 @@ class BatchDeployment(Deployment):
             self.retry_doc = doc
             self.half_built = {r.get("pattern_name") or r["name"]: r["name"] for r in doc["vms"]
                                if r["status"] == BUILDING or r.get("unconfirmed") or r.get("cleanup_failed")}
-            self.known_runs = [doc for _f, doc in self.retry_runs] + later_retries(self.retry_runs)
+            self.other_retries = later_retries(self.retry_runs)
+            self.known_runs = [doc for _f, doc in self.retry_runs + self.other_retries]
             self.unknown_run = results.unknown_run(self.retry_runs, self.retry_gone)
             answers = doc.get("answers")
             if isinstance(answers, dict) and answers:
@@ -1092,7 +1096,7 @@ class BatchDeployment(Deployment):
         for s in self.slots:
             s.blockers, s.warnings, s.replace_vm = [], [], None
             left = self._left_by_earlier_runs(names[s], existing)
-            s.left = left[0][0].name if left else None
+            s.left, s.unresolved = list(dict.fromkeys(x.name for x, _what, _ask in left)), bool(left)
             t = s.target
             if t.problem:
                 s.blockers.append(t.problem)
@@ -1175,30 +1179,34 @@ class BatchDeployment(Deployment):
     def _left_names(self, s: Slot) -> list[str]:
         """The names under which an earlier run may have left a VM for this one, its own last. Empty when the results files
         say what became of every one of them."""
-        rows = [(next((r for r in run["vms"] if (r.get("pattern_name") or r["name"]) == s.pattern_name),
+        rows = [(next((r for r in run["vms"] if _pattern_name(r) == s.pattern_name),
                       {"name": s.pattern_name, "status": NOT_STARTED}), results.finished(run)) for run in self.known_runs]
         if not self.unknown_run and all(doubt(r, ended) is None for r, ended in rows):
             return []
         # `replace` would delete the VM of its own name; next-free builds beside one that is somebody else's, as the runs
         # before knew when they gave theirs another name
-        names = {r["name"] for r, _ended in rows} | ({s.name} if self.name_conflict == "replace" else set())
+        names = {name for r, _ended in rows for name in (r["name"], *_left_alone(r))}
+        if self.name_conflict == "replace":
+            names.add(s.name)
         return sorted(names, key=lambda name: (name == s.pattern_name, name))
 
     def _left_open(self, x: ExistingVM) -> tuple[str, bool] | None:
-        """What is not settled about a VM with one of those names, and whether it may be complete. Its Notes say which run
-        made it, and that run's file what became of it, unless the run has no end, the file is missing, or the VM cannot
-        be read. None: nothing, or it is not an earlier run's."""
+        """What is not settled about a VM with one of those names, and whether only a person may replace it. Its Notes say
+        which run made it, and that run's file what became of it, unless the run has no end, the file is missing, or the VM
+        cannot be read. None: nothing, or it is not an earlier run's."""
         what = f"'{x.name}' ({x.where})"
         if x.uuid is None and not x.marked:
             return f"an earlier run may have made {what}, and it may be complete: it cannot be read", True
         runs = [run for run in self.known_runs if run.get("batch_id") == (x.batch or None)]
         found = {doubt(next((r for r in run["vms"] if r["name"] == x.name), {"status": NOT_STARTED}), results.finished(run))
                  for run in runs}
-        if True in found:
+        if MAY_BE_COMPLETE in found:
             return f"an earlier run, which did not finish, made {what}: it may be complete", True
-        if False in found:
+        if UNCONFIRMED in found:
+            return f"an earlier run was interrupted while it created {what}: what became of that VM was never confirmed", True
+        if INCOMPLETE in found:
             return f"an earlier run made {what}, and could not finish or delete it", False
-        noted = any(r["name"] == x.name and _left_alone(r) for run in self.known_runs for r in run["vms"])
+        noted = any(x.name in _left_alone(r) for run in self.known_runs for r in run["vms"])
         why = self.unknown_run or (results.NOT_ALL_RUNS if noted else None)
         if why and x.batch and not runs:
             return f"an earlier run may have made {what}, and it may be complete: {why}", True
@@ -1206,22 +1214,52 @@ class BatchDeployment(Deployment):
 
     def _left_by_earlier_runs(self, names: list[str], existing: dict[str, list[ExistingVM]]
                               ) -> list[tuple[ExistingVM, str, bool]]:
-        """The VMs of these names that are not settled: each with what is known of it, and whether it may be complete. One
-        that is not only matters when a VM would be built beside it: `replace` replaces it."""
-        found = [(x, *why) for name in names for x in existing.get(name, []) if (why := self._left_open(x))]
-        return [v for v in found if v[2] or self.name_conflict != "replace"]
+        """The VMs of these names that are not settled: each with what is known of it, and whether only a person may replace
+        it."""
+        return [(x, *why) for name in names for x in existing.get(name, []) if (why := self._left_open(x))]
+
+    def _deployed_since(self, s: Slot) -> list[tuple[str, str]]:
+        """VMs that other retries have deployed, and that the file that is retried does not know of: (name, what to tell). Such
+        a retry's own file says so, if it has an end. It is the VM that `replace` would delete, or one for this VM, if that
+        retry ended after the last try that the file leads back to: then the file is out of date here, whatever has the name now."""
+        if (old := s.replace_vm) is None:
+            return []
+        tried = max((run.get("started") or "" for _f, run in self.retry_runs for r in run["vms"]
+                     if _pattern_name(r) == s.pattern_name and r["status"] not in (SKIPPED, NOT_STARTED)), default="")
+        found = []
+        for f, run in self.other_retries:
+            for r in run["vms"] if results.finished(run) else []:
+                if r["status"] not in (DEPLOYED, PROBLEM):
+                    continue
+                if _is_vm(r, run, old):
+                    name, at = old.name, old.where
+                elif _pattern_name(r) == s.pattern_name and run["finished"] > tried:
+                    name, at = r["name"], f"ID {r.get('moid') or '?'}"
+                else:
+                    continue
+                found.append((name, f"another retry of this batch ({f.name}) has deployed '{name}' ({at})"))
+        return found
 
     def _check_left(self, s: Slot, left: list[tuple[ExistingVM, str, bool]]) -> None:
         """A VM that an earlier run left stays as it is until somebody has looked at it, however many retries follow: there
-        is never a second one beside it, and one that may be complete is only replaced by a person, who is told."""
-        if s.replace_vm is not None and self.p.interactive:
-            s.warnings += [what for _x, what, _maybe in left]
-        elif left:
+        is never a second one beside it, also not when a person agrees to replace another one. One that may be complete, or
+        whose creation was never confirmed, is only replaced by a person, who is told. The same goes for any VM when another
+        retry has deployed this one since."""
+        old, since = s.replace_vm, self._deployed_since(s)
+        left = [v for v in left if v[2] or v[0] is not old]  # one that is known to be incomplete is settled when it is replaced
+        s.left = list(dict.fromkeys([x.name for x, _what, _ask in left] + [name for name, _what in since]))
+        s.unresolved = bool(left)
+        told = [what for _x, what, _ask in left] + [what for _name, what in since]
+        if old is not None and self.p.interactive and all(x is old for x, _what, _ask in left):
+            s.warnings += told
+        elif told:
             s.replace_vm = s.plan.replace_vm = None
             s.warnings.clear()  # nothing is deleted
-            if not s.blockers or s.left != s.name:  # else _check_name has named it
-                s.blockers.append(f"{left[0][1]}. Look at that VM, and delete it first if it is not complete "
-                                  "(vmdeploy destroy)")
+            if not s.blockers or s.left != [s.name]:  # else _check_name has named it
+                s.blockers.append("; ".join(told) + (
+                    ". Retry with that file instead, or without --yes" if not left else
+                    ". Look at that VM, and delete it first if it is not complete (vmdeploy destroy)" if len(told) == 1 else
+                    ". Look at each of these VMs, and first delete those that are not complete (vmdeploy destroy)"))
 
     def _portgroup_vlans(self) -> dict[str, dict[str, int]]:
         """Host name -> {standard port group name: VLAN ID}, for the batch's hosts, in one read."""
@@ -1445,7 +1483,7 @@ class BatchDeployment(Deployment):
     def _skip(self, slots) -> None:
         for s in slots:
             s.status, s.step, s.error = SKIPPED, "checks", "; ".join(s.blockers)
-            s.name = s.left or s.name  # in this run's file too: the next retry looks for that VM by the name there
+            s.name = s.left[0] if s.left else s.name  # _row names all of them
 
     def _slot_table(self) -> Table:
         many = len(self.slots) > REVIEW_FULL_LIST
@@ -1673,7 +1711,7 @@ class BatchDeployment(Deployment):
         for s in self.slots:
             if s.status == BUILDING:  # its worker ended without a result: never reported as not started
                 s.status, s.error = FAILED, "its build ended unexpectedly (see the log)"
-                s.kept, s.unconfirmed = s.vm_id is not None, s.vm_id is None
+                s.kept, s.unconfirmed = s.vm_id is not None, True  # how far it came is not known: it may be complete
         doc = self._results(datetime.now())
         path = self.file.write(lambda: doc, last=True)
         if path:
@@ -1715,8 +1753,10 @@ class BatchDeployment(Deployment):
                 "console_url": r.get("console_url"),
                 "warnings": [scrub(w) for w in s.warnings + list(r.get("warnings") or [])],
                 "timings_s": r.get("timings_s")}
-        still_open = s.left and not s.replaced and s.status not in (DEPLOYED, PROBLEM)  # as the earlier run left it
-        return {**row, "recovery": UNRESOLVED if still_open else recovery(row)}
+        # every VM that other runs left and that is still there: the next retry looks for them, and may have no other file that
+        # names them
+        left = s.left if s.replaced != "deleted" and s.status not in (DEPLOYED, PROBLEM) else []
+        return {**row, "left": left, "recovery": UNRESOLVED if left and s.unresolved else recovery(row)}
 
 
 HIDDEN = "********"
@@ -2327,7 +2367,8 @@ def print_summary(doc: dict, seconds: float | None, path: Path | None, manifest_
             p.add_row(esc(r["name"]), esc(r["host"] or "?"), what, esc(r.get("step") or ""), esc(why))
         console.print(p)
         left = [r["name"] for r in problems if recovery(r) == LEFT_BEHIND and r["status"] != PROBLEM]
-        unknown = [r["name"] for r in problems if r.get("recovery", recovery(r)) == UNRESOLVED]
+        unknown = [name for r in problems if r.get("recovery", recovery(r)) == UNRESOLVED
+                   for name in dict.fromkeys([r["name"], *(r.get("left") or [])])]
         if left:
             console.print(f"[yellow]Not undone by a retry: {esc(', '.join(left))}. A VM or its folder is still there, or "
                           "the VM it replaces is gone (vmdeploy cannot bring back a deleted VM).[/]")
@@ -2429,18 +2470,34 @@ def holds_vm(r: dict) -> bool:
             or bool(r.get("unconfirmed")))
 
 
-def _left_alone(r: dict) -> bool:
-    """Does a results row say that its run left a VM of an earlier one alone (_check_left)?"""
-    return r["status"] == SKIPPED and r.get("recovery") == UNRESOLVED
+def _left_alone(r: dict) -> list[str]:
+    """The names of the VMs that a results row's run found and left alone (_check_left)."""
+    return r.get("left") or ([r["name"]] if r["status"] == SKIPPED and r.get("recovery") == UNRESOLVED else [])
 
 
-def doubt(r: dict, ended: bool) -> bool | None:
-    """What a results row leaves open about its VM, if that is there. True: it may be complete, because its run has no
-    end (`ended`), so the file can be older than the VM, or because a retry left it alone for that. False: it is not
-    complete, but its run could not delete it, or lost track of it. None: nothing."""
-    if r["status"] == BUILDING or _left_alone(r) or (not ended and r["status"] in (NOT_STARTED, DEPLOYED, PROBLEM)):
+def _pattern_name(r: dict) -> str:
+    """The name that a results row's VM has in the batch: its own can be another one (name_conflict: next-free)."""
+    return r.get("pattern_name") or r["name"]
+
+
+def _is_vm(r: dict, run: dict, x: ExistingVM) -> bool:
+    """Is this VM the one of a results row? By its instance UUID (its ID, in a file of 0.2.0), or by its name and the batch that
+    its Notes name."""
+    if r["instance_uuid"] == x.uuid if r.get("instance_uuid") else r.get("moid") == x.moid:
         return True
-    return False if r.get("unconfirmed") or r.get("cleanup_failed") else None
+    return r["name"] == x.name and bool(x.batch) and x.batch == run.get("batch_id")
+
+
+MAY_BE_COMPLETE, UNCONFIRMED, INCOMPLETE = "may be complete", "unconfirmed", "incomplete"
+
+
+def doubt(r: dict, ended: bool) -> str | None:
+    """What a results row leaves open about its VM, if that is there. MAY_BE_COMPLETE: its run has no end (`ended`), so the
+    file can be older than the VM, or a retry left it alone. UNCONFIRMED: its run was interrupted while the server created
+    it, and never learned what became of it. INCOMPLETE: its run could not delete it. None: nothing."""
+    if r["status"] == BUILDING or _left_alone(r) or (not ended and r["status"] in (NOT_STARTED, DEPLOYED, PROBLEM)):
+        return MAY_BE_COMPLETE
+    return UNCONFIRMED if r.get("unconfirmed") else INCOMPLETE if r.get("cleanup_failed") else None
 
 
 def held_addresses(docs: list[dict]) -> list[tuple[str, str]]:

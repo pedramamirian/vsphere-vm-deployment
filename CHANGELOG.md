@@ -222,11 +222,14 @@ tested on a real vCenter or ESXi host yet: [testing status](docs/testing.md#stat
 - A batch saves its results file while it runs, not only at its end: one that is killed leaves a record of the VMs it
   made and of those it was building. `vmdeploy logs` shows which batches have no end. Deleting or retrying one asks
   whether it is over (and is refused with `--yes`). A results file without an entry for the end is treated the same way.
-  When Windows refuses a save because another program has the file open, vmdeploy tries again while it builds VMs. A retry
-  builds no second VM beside one that a killed run made, and replaces it only when a person agrees, not with `--yes`. The
-  same goes for every later retry, also when that run's file is missing, or when the same command is given again after a
-  retry was killed. `destroy --batch` with a retry's file ends with exit code 4 when a run before it did not finish. The
-  README says what the file cannot tell.
+  When Windows refuses a save because another program has the file open, vmdeploy tries again while it builds VMs.
+  `destroy --batch` with a retry's file ends with exit code 4 when a run before it did not finish. The README says what the
+  file cannot tell.
+- A retry builds no second VM beside one that a killed run made, or whose creation was never confirmed, and replaces it only
+  when a person agrees, not with `--yes`. The same goes for every later retry, also when that run's file is missing, when the
+  same command is given again after a retry was killed, or when there are several such VMs under different names: the results
+  file names all of them (`left`). With an older results file, `--replace` asks before it deletes a VM for one that a later
+  retry has deployed, and with `--yes` it does not, as long as that retry's file is in the log folder.
 - A static address counts as free only when the VM being replaced has it, not another VM of the same name.
 - A VM imported from an OVA carries vmdeploy's marker from the start, not only once its disks are uploaded.
 - `--sha256` and `image.sha256` are checked for presets too. They were ignored; now a preset whose published checksum

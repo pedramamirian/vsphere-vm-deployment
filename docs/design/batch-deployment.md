@@ -417,17 +417,27 @@ has the temporary file open for longer, that one can stay, hidden. Nothing reads
 what it knew: not a VM whose creation the server had not confirmed yet, or that came after the last save that worked.
 
 So a VM that such a file calls `building` or `not-started` may be complete. Its Notes name the run that made it. As long as it
-is there, no retry builds another one next to it, and only a person replaces it, who is told. A retry that ends settles
-nothing: it left that VM alone, and its own file says `unresolved` for it, under the name it has. This is why a retry looks at
-every run back to the first. When one of their files is missing, or they do not show which batches there were, a VM that names
-a batch they do not know is treated the same way. One that names no batch is not: since 0.3.0, the first version whose killed
-runs leave a file, every batch notes its ID in its VMs. A run that ended but could not delete a VM, or lost track of it, left
-one that is not complete: no second one next to it either, but `replace` replaces it.
+is there, no retry builds another one next to it, and only a person replaces it, who is told. The same goes for a VM whose
+creation was never confirmed (`unconfirmed`), also when its run ended. A retry that ends settles nothing: it left that VM
+alone, and its own file says `unresolved` for it, under the name it has. This is why a retry looks at every run back to the
+first. When one of their files is missing, or they do not show which batches there were, a VM that names a batch they do not
+know is treated the same way. One that names no batch is not: since 0.3.0, the first version whose killed runs leave a file,
+every batch notes its ID in its VMs. A run that ended but could not delete a VM left one that is not complete: no second one
+next to it either, but `replace` replaces it, also with `--yes`.
 
-A retry also looks in the log folder for other retries of the runs before it. The usual case: a retry is killed, and the same
-command is given again, with the older file. What the killed one made is left alone then too, also what its file calls
-`deployed`. What a later retry that ended deployed is not: with the older file it is on the list again, and `replace`
-replaces it. A file that is somewhere else, or damaged, is not found.
+Earlier runs can have left several VMs for the same one, under different names: web-01, and web-01-2 from a run with
+`next-free`. A retry names all of them, in its messages and in its file (`left`), because the next retry may have no other
+file that does. `replace` settles only the VM that it replaces, the one whose name the pattern gives. While another one is
+there, nothing is replaced or built, also not when a person is asked: the question would be about one VM, and the other would
+be forgotten.
+
+A retry also looks in the log folder for other retries of the runs before it. The usual case: the same command is given again,
+with the older file. What a killed retry made is left alone then too, also what its file calls `deployed`. When another retry
+has deployed the VM, and ended after the last try that the older file leads back to, that file is out of date. `replace` then
+names that retry and its VM before it asks, and with `--yes` replaces nothing for this VM, whichever VM has the name now. The
+same goes when the VM to replace is one that another retry deployed: that retry's file has its instance UUID (its ID, in a
+file of 0.2.0), or its Notes name that batch. `next-free` still builds another one, as beside any VM. A file that is somewhere
+else, renamed or damaged is not found: then `replace` with `--yes` deletes what the other retry deployed.
 
 A results file is input like any other: it can be damaged, edited, or another person's. `results.read` takes it as a whole
 or refuses it, before signing in: known statuses, IDs, addresses and times of the right form, no ID twice. `retry_of` counts

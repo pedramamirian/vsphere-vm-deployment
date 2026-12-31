@@ -85,6 +85,7 @@ _VM: dict[str, Callable[[object], bool]] = {
     "name": _line, "pattern_name": _line, "status": lambda v: isinstance(v, str) and v in STATUSES,
     "host": _text, "datastore": _text, "address": _address, "moid": _matches(_VM_ID), "instance_uuid": _matches(_UUID),
     "kept": _flag, "created": _flag, "cleanup_failed": _flag, "unconfirmed": _flag, "replaced": _replaced,
+    "left": lambda v: isinstance(v, list) and all(map(_line, v)),
     "step": _text, "error": _text, "hint": _text, "console_url": _text,
 }
 _SOURCE: dict[str, Callable[[object], bool]] = {
